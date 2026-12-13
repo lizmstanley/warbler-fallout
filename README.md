@@ -21,6 +21,22 @@ It combines NEXRAD weather radar, weather forecasts, eBird checklists, migration
 
 Not affiliated with the Cornell Lab of Ornithology.
 
+NEXRAD Level II data courtesy of NOAA's National Centers for Environmental Information, through the NOAA Open Data Dissemination program. Products built from it here are modified data, not original NOAA data.
+
+## Radar scans
+
+Save every scan a radar recorded from local sunset to the next local sunrise, for each night in a date range:
+
+```sh
+uv run warbler-fallout radar fetch --site KMPX --start 2024-05-10 --end 2024-05-20
+```
+
+- `--site`: one of KMPX (Twin Cities), KFSD (Sioux Falls), KDMX (Des Moines), KARX (La Crosse).
+- `--start`, `--end`: the first and last night, by the local date of the sunset.
+- `--data-dir`: where to save scans. Default `data/nexrad`. Files land in `<SITE>/<YYYY>/<MM>/<DD>/` by the scan's UTC date, as in the archive.
+
+Scans come from the public `unidata-nexrad-level2` bucket on AWS over HTTPS; no AWS account is needed. A night holds about 70 to 120 scans of 2 to 8 MB each. Running the command again skips scans already saved. A scan that fails three times is reported, the rest of the night continues, and the command exits with status 1. If a day's file listing still fails after three tries, the command stops, reports the nights so far, and exits with status 1.
+
 ## Overnight weather
 
 ```sh

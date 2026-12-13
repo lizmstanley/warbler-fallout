@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable, Sequence
 
 from warbler_fallout import ebird_cli
+from warbler_fallout.radar import cli as radar_cli
 from warbler_fallout.weather import cli as weather_cli
 
 
@@ -16,6 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     ebird_cli.register(commands)
     weather_cli.register(commands)
+    radar_cli.register(commands)
     return parser
 
 
