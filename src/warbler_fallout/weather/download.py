@@ -1,0 +1,101 @@
+import logging
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from urllib.parse import urlsplit
+
+logger = logging.getLogger(__name__)
+
+USER_AGENT = "warbler-fallout (+https://github.com/lizmstanley/warbler-fallout)"
+REQUEST_TIMEOUT_S = 60.0
+RETRY_STATUSES = frozenset({429, 503})
+MAX_ATTEMPTS = 6
+FIRST_BACKOFF_S = 5.0
+MAX_BACKOFF_S = 120.0
+
+
+class DownloadThrottledError(OSError):
+    """The server kept answering 429 or 503 through every allowed attempt."""
+
+    def __init__(self, url: str, attempts: int, status: int) -> None:
+        super().__init__(f"download: {url} still answered HTTP {status} after {attempts} attempts")
+        self.url = url
+        self.attempts = attempts
+        self.status = status
+
+
+class PoliteDownloader:
+    """Downloads over HTTPS, waiting at least `min_interval_s` between requests.
+
+    Retries 429 and 503 with backoff.
+    """
+
+    def __init__(
+        self,
+        min_interval_s: float,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._min_interval_s = min_interval_s
+        self._clock = clock
+        self._sleep = sleep
+        self._last_request_at: float | None = None
+
+    def __call__(self, url: str) -> bytes:
+        """@raises DownloadThrottledError: still throttled after the last attempt."""
+        if urlsplit(url).scheme != "https":
+            raise ValueError(f"download: only https URLs are fetched, got {url!r}")
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return self._get(url)
+            except urllib.error.HTTPError as err:
+                if err.code not in RETRY_STATUSES:
+                    raise
+                err.close()
+                if attempt == MAX_ATTEMPTS:
+                    raise DownloadThrottledError(url, attempt, err.code) from err
+                wait = _retry_wait_s(err, attempt)
+                logger.warning("HTTP %d from %s; waiting %.0f s", err.code, url, wait)
+                self._sleep(wait)
+        raise AssertionError("unreachable: the last attempt returns or raises")
+
+    def _get(self, url: str) -> bytes:
+        self._wait_for_turn()
+        logger.info("downloading %s", url)
+        # S310: the scheme is checked above, so no file: or custom scheme reaches urlopen.
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_S) as response:  # noqa: S310
+                body: bytes = response.read()
+        finally:
+            self._last_request_at = self._clock()
+        return body
+
+    def _wait_for_turn(self) -> None:
+        if self._last_request_at is None:
+            return
+        remaining = self._min_interval_s - (self._clock() - self._last_request_at)
+        if remaining > 0:
+            self._sleep(remaining)
+
+
+def cached(path: Path, is_kept: bool, download: Callable[[], bytes]) -> bytes:
+    """The saved copy at `path` when `is_kept`, else a fresh download, saved when `is_kept`."""
+    if is_kept and path.exists():
+        return path.read_bytes()
+    body = download()
+    if is_kept:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(f"{path.name}.partial")
+        partial.write_bytes(body)
+        partial.replace(path)
+    return body
+
+
+def _retry_wait_s(err: urllib.error.HTTPError, attempt: int) -> float:
+    """Seconds from a numeric Retry-After, else doubling backoff; capped either way."""
+    retry_after = (err.headers.get("Retry-After") or "").strip() if err.headers else ""
+    wait = float(retry_after) if retry_after.isdigit() else FIRST_BACKOFF_S * 2 ** (attempt - 1)
+    return min(wait, MAX_BACKOFF_S)
