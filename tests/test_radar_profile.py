@@ -2,6 +2,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import h5py
 import pytest
 
 from warbler_fallout.radar.profile import (
@@ -18,8 +19,11 @@ FIXTURE = Path(__file__).parent / "fixtures" / "vol2bird" / "KMPX20240516_040448
 class FakeProfiler:
     """Writes the recorded profile for each scan not named in ``failing``."""
 
-    def __init__(self, failing: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self, failing: frozenset[str] = frozenset(), unreadable: frozenset[str] = frozenset()
+    ) -> None:
         self.failing = failing
+        self.unreadable = unreadable
         self.calls: list[tuple[Path, tuple[str, ...]]] = []
 
     def __call__(
@@ -28,8 +32,12 @@ class FakeProfiler:
         self.calls.append((scan_dir, tuple(scan_names)))
         profiles = {}
         for name in scan_names:
-            if name not in self.failing:
-                profiles[name] = Path(shutil.copy(FIXTURE, profile_dir / f"{name}.h5"))
+            if name in self.failing:
+                continue
+            profiles[name] = Path(shutil.copy(FIXTURE, profile_dir / f"{name}.h5"))
+            if name in self.unreadable:
+                with h5py.File(profiles[name], "r+") as handle:
+                    handle["what"].attrs["time"] = b"040461"
         return profiles
 
 
@@ -114,3 +122,20 @@ def test_profile_scans_reports_a_scan_without_a_profile_and_keeps_the_rest(
         (good, ProfileOutcome.PROFILED),
     ]
     assert recorded_source_files(out) == {good.name}
+
+
+def test_profile_scans_fails_a_scan_whose_profile_cannot_be_read_and_keeps_the_rest(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    bad = _touch(tmp_path / "KMPX20240516_040448_V06")
+    good = _touch(tmp_path / "KMPX20240516_041047_V06")
+    out = tmp_path / "profiles.csv"
+
+    results = list(profile_scans((bad, good), out, FakeProfiler(unreadable=frozenset({bad.name}))))
+
+    assert [(r.scan, r.outcome) for r in results] == [
+        (bad, ProfileOutcome.FAILED),
+        (good, ProfileOutcome.PROFILED),
+    ]
+    assert recorded_source_files(out) == {good.name}
+    assert "lacks a valid nominal time" in caplog.text
