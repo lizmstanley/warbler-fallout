@@ -37,6 +37,19 @@ uv run warbler-fallout radar fetch --site KMPX --start 2024-05-10 --end 2024-05-
 
 Scans come from the public `unidata-nexrad-level2` bucket on AWS over HTTPS; no AWS account is needed. A night holds about 70 to 120 scans of 2 to 8 MB each. Running the command again skips scans already saved. A scan that fails three times is reported, the rest of the night continues, and the command exits with status 1. If a day's file listing still fails after three tries, the command stops, reports the nights so far, and exits with status 1.
 
+## Birds aloft
+
+Turn saved scans into vertical profiles of birds aloft: density, speed, and direction in 200 m altitude bins up to 5000 m.
+
+```sh
+uv run warbler-fallout radar profile data/nexrad/KMPX/2024/05/16 --out output/profiles.csv
+```
+
+- Arguments: scan files, used as given, or folders, searched for volume scans (`_MDM` metadata files are skipped).
+- `--out`: a [VPTS CSV 1.1](https://aloftdata.eu/vpts-csv/) file, one row per scan and altitude bin. New rows are appended. A scan whose file name is already in the file is skipped, so rerunning a night adds only new scans.
+
+Needs Docker and nothing else. The command runs [vol2bird](https://github.com/adokter/vol2bird) (Dokter et al. 2011, MIT license) from the `adokter/vol2bird` image, pinned by digest (vol2bird 0.5.0), with its default settings. The first run pulls the image. One container runs per folder of scans, with no network. A scan vol2bird cannot profile is reported, the rest continue, and the command exits with status 1. See [docs/method.md](docs/method.md#birds-aloft) for the columns.
+
 ## Overnight weather
 
 ```sh

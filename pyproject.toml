@@ -5,7 +5,10 @@ description = "Warbler Fallout Forecast: the chance of a warbler fallout in the 
 readme = "README.md"
 license = "PolyForm-Noncommercial-1.0.0"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "h5py>=3.16.0",
+    "numpy>=2.5.5",
+]
 
 [project.scripts]
 warbler-fallout = "warbler_fallout.cli:main"
@@ -35,5 +38,13 @@ select = ["E", "F", "W", "I", "B", "UP", "DTZ", "S", "T20", "N"]
 strict = true
 files = ["src", "tests"]
 
+# h5py ships no type hints.
+[[tool.mypy.overrides]]
+module = ["h5py"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "docker: runs vol2bird in Docker on a local scan named by WARBLER_FALLOUT_TEST_SCAN",
+]
