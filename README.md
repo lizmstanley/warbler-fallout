@@ -50,6 +50,21 @@ uv run warbler-fallout radar profile data/nexrad/KMPX/2024/05/16 --out output/pr
 
 Needs Docker and nothing else. The command runs [vol2bird](https://github.com/adokter/vol2bird) (Dokter et al. 2011, MIT license) from the `adokter/vol2bird` image, pinned by digest (vol2bird 0.5.0), with its default settings. The first run pulls the image. One container runs per folder of scans, with no network. A scan vol2bird cannot profile is reported, the rest continue, and the command exits with status 1. See [docs/method.md](docs/method.md#birds-aloft) for the columns.
 
+## Radar nights
+
+Reduce a radar's profiles to one row per night: birds crossing, the peak, heading, speed, and height.
+
+```sh
+uv run warbler-fallout radar nights --profiles output/profiles.csv --site KMPX \
+  --start 2024-05-10 --end 2024-05-20 --out output/nights.csv
+```
+
+- `--profiles`: a VPTS CSV file from `radar profile`. Rows for other radars are ignored.
+- `--site`, `--start`, `--end`: as for `radar fetch`.
+- `--out`: the CSV file to write, replaced if it exists.
+
+Every night in the range gets a row. A night with too few profiles or mostly rain is flagged in `gap_flag` or `rain_flag`, not dropped. See [docs/method.md](docs/method.md#radar-nights) for the formulas, columns, and thresholds.
+
 ## Overnight weather
 
 ```sh
