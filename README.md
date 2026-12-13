@@ -65,6 +65,36 @@ uv run warbler-fallout radar nights --profiles output/profiles.csv --site KMPX \
 
 Every night in the range gets a row. A night with too few profiles or mostly rain is flagged in `gap_flag` or `rain_flag`, not dropped. See [docs/method.md](docs/method.md#radar-nights) for the formulas, columns, and thresholds.
 
+## Radar backfill
+
+Fetch, profile, and summarize every night of the migration seasons in one command:
+
+```sh
+uv run warbler-fallout radar backfill --years 2022 2023 2024
+```
+
+- `--sites`: radars to run. Default all four: KMPX, KFSD, KDMX, KARX.
+- `--years`: years to run. Required.
+- `--season`: `spring` (April 15 to June 10), `fall` (August 10 to October 15), or `both`. Default `both`.
+- `--workers`: nights run at once. Default 2.
+- `--keep-scans`: keep raw scans. By default a night's scans are deleted once the night is done.
+- `--data-dir`: where scans go while a night runs. Default `data/nexrad`.
+- `--out-dir`: where results go. Default `output/radar`.
+
+Each radar-night runs `radar fetch`, `radar profile`, and `radar nights` for that one night. Under `--out-dir`, each radar gets:
+
+- `<SITE>/profiles/<night>.csv`: the night's VPTS CSV profiles.
+- `<SITE>/done/<night>.csv`: the night's summary row. Its presence marks the night done.
+- `<SITE>/nights.csv`: every done night of the radar, one row each, rebuilt at the end of each run.
+
+Stop the command at any time with Ctrl-C and run it again: nights not yet started are cancelled, done nights are skipped, and a night cut off partway keeps its downloaded scans and profiles. A night that fails (a scan that will not download, a listing that fails, Docker trouble) gets no done marker and runs again next time; its scans stay on disk. A night with gaps, mostly rain, or scans vol2bird could not profile is done but flagged. A stopped run writes no table or run log; the next run writes both.
+
+Each run writes `backfill-<UTC start>.log` to `--out-dir`: how many nights were done, flagged, already done, and failed, then one line per flagged or failed night with the reason. The command exits with status 1 if any night failed. If nights are pending and Docker is not available, it exits with status 2 before any night runs and writes no log.
+
+Nights that have not ended at least a day ago are left out, so the archive holds all their scans before a night is marked done.
+
+Each worker holds one night's scans on disk while the night runs. Two May nights at KMPX had 68 and 107 scans, 1.6 GB together, and took 11 minutes with 2 workers.
+
 ## Overnight weather
 
 ```sh
