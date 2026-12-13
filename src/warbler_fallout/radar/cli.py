@@ -1,6 +1,7 @@
 """The ``radar`` command group."""
 
 import argparse
+import csv
 import logging
 from collections import Counter
 from datetime import date
@@ -17,8 +18,17 @@ from warbler_fallout.radar.profile import (
     profile_scans,
 )
 from warbler_fallout.radar.sites import SITES, RadarSite
+from warbler_fallout.radar.summary import (
+    NIGHT_COLUMNS,
+    BinSpacingError,
+    DuplicateBinError,
+    NightSummary,
+    VptsValueError,
+    night_row,
+    summarize_nights,
+)
 from warbler_fallout.radar.vol2bird import DockerError, ensure_image, run_vol2bird
-from warbler_fallout.radar.vpts import ProfileFormatError, VptsHeaderError
+from warbler_fallout.radar.vpts import ProfileFormatError, VptsHeaderError, VptsRowError
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +65,20 @@ def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> N
     )
     profile.add_argument("--out", required=True, type=Path, help="VPTS CSV file to append to")
     profile.set_defaults(handler=_run_profile)
+    nights = radar_commands.add_parser(
+        "nights",
+        help="summarize a site's VPTS CSV profiles as one row per night in a date range",
+    )
+    nights.add_argument("--profiles", required=True, type=Path, help="VPTS CSV file to read")
+    nights.add_argument("--site", required=True, type=str.upper, choices=sorted(SITES))
+    nights.add_argument(
+        "--start", required=True, type=date.fromisoformat, help="first night, YYYY-MM-DD"
+    )
+    nights.add_argument(
+        "--end", required=True, type=date.fromisoformat, help="last night, YYYY-MM-DD"
+    )
+    nights.add_argument("--out", required=True, type=Path, help="CSV file to write")
+    nights.set_defaults(handler=_run_nights)
 
 
 def _run_fetch(args: argparse.Namespace) -> int:
@@ -133,3 +157,47 @@ def _profile(scans: tuple[Path, ...], out: Path) -> tuple[Counter[ProfileOutcome
         if result.outcome is ProfileOutcome.FAILED:
             logger.error("radar profile: vol2bird made no profile from %s", result.scan)
     return tallies, rows
+
+
+def _run_nights(args: argparse.Namespace) -> int:
+    profiles: Path = args.profiles
+    out: Path = args.out
+    start: date = args.start
+    end: date = args.end
+    if end < start:
+        logger.error("radar nights: --end %s is before --start %s", end, start)
+        return 2
+    if not profiles.is_file():
+        logger.error("radar nights: %s does not exist", profiles)
+        return 2
+    if out.exists() and out.samefile(profiles):
+        logger.error("radar nights: --out %s would replace the profiles it reads", out)
+        return 2
+    try:
+        summaries = tuple(summarize_nights(profiles, SITES[args.site], start, end))
+    except (
+        VptsHeaderError,
+        VptsRowError,
+        VptsValueError,
+        BinSpacingError,
+        DuplicateBinError,
+    ) as err:
+        logger.error("%s", err)
+        return 2
+    _write_nights(out, summaries)
+    logger.info(
+        "radar nights: %d nights written to %s, %d flagged for gaps, %d flagged for rain",
+        len(summaries),
+        out,
+        sum(summary.is_gappy for summary in summaries),
+        sum(summary.is_rainy for summary in summaries),
+    )
+    return 0
+
+
+def _write_nights(out: Path, summaries: tuple[NightSummary, ...]) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=NIGHT_COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(night_row(summary) for summary in summaries)

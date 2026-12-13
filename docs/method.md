@@ -80,3 +80,63 @@ A blank cell is no data: vol2bird had too few points in the bin to estimate the 
 ### vol2bird version
 
 The Docker image `adokter/vol2bird` is pinned by digest at vol2bird 0.5.0.9169, the newest image published. vol2bird 0.6.0 exists only as source. On a KMPX scan from 2024-05-16 04:04 UTC (the night of 2024-05-15), the 0.5.0 image gave about 150 birds/km³ at 400-800 m, flying north at 15-17 m/s.
+
+## Radar nights
+
+`warbler-fallout radar nights` reduces a radar's VPTS CSV profiles to one row per night, so nights can be ranked and lined up with weather and morning bird counts.
+
+```sh
+uv run warbler-fallout radar nights --profiles output/profiles.csv --site KMPX \
+  --start 2024-05-10 --end 2024-05-20 --out output/nights.csv
+```
+
+A night runs from local sunset to the next local sunrise at the radar, the same window `radar fetch` downloads, and is named by the date of the sunset. Profiles from other radars, and profiles taken in daylight, are ignored. A profile that repeats an altitude bin, as when two profile files are joined, stops the command. Every night in the range gets a row, even one with no profiles.
+
+### Integration
+
+The quantities follow `integrate_profile` in bioRad 0.13.0 with its defaults: no altitude limits (`alt_min = 0`, `alt_max = Inf`), so every bin counts, and no migration direction (`alpha = NA`), so traffic counts birds flying any way.
+
+Dokter, A. M., et al. (2019). bioRad: biological analysis and visualization of weather radar data. *Ecography* 42, 852-860. https://doi.org/10.1111/ecog.04028. Function reference: https://adriaandokter.com/bioRad/reference/integrate_profile.html
+
+For each profile, with bins *i* of width Δh (km, 0.2 for vol2bird), density `dens` (birds/km³), and ground speed `ff` (m/s):
+
+- Vertically integrated density, birds/km²: vid = Σ densᵢ · Δh.
+- Migration traffic rate, birds per km of front per hour: mtr = 3.6 · Σ densᵢ · ffᵢ · Δh. The 3.6 turns m/s into km/h.
+
+Blank and `NaN` cells add nothing, as with bioRad's `na.rm = TRUE`. A bin with birds but `NaN` speed (vol2bird's `gap`) counts toward vid but not mtr.
+
+Each profile stands for half the time to the profile before it plus half the time to the one after (the first and last stand for half a gap). A gap of an hour or more (bioRad's `interval_max`, 3600 s) counts as the mean of the shorter gaps that night. This follows bioRad's documentation. bioRad's code instead caps every profile's time at that mean, which undercounts a night that mixes 5- and 10-minute scans.
+
+### Columns
+
+| Column | Meaning |
+| --- | --- |
+| `radar`, `night` | Radar ID and the local date of the sunset. |
+| `night_start`, `night_end` | Sunset and sunrise, UTC. |
+| `scans` | Profiles in the night. |
+| `expected_scans` | Night length divided by the median time between profiles. Blank with fewer than two profiles. |
+| `migration_traffic` | Birds per km of front crossing during the night: Σ mtr · hours each profile stands for. Blank with no profiles. |
+| `peak_density`, `peak_time` | The highest vid (birds/km²) and the time of its profile. |
+| `direction` | Direction birds fly toward, degrees from north, from the mean east and north ground speeds. |
+| `ground_speed` | Mean ground speed, m/s. |
+| `flight_height` | Mean flight height, m above sea level, at the middle of each bin. |
+| `rain_scans` | Profiles that look rain-dominated. |
+| `gap_flag`, `rain_flag` | `TRUE` for a night to treat with care. See below. |
+
+Means are weighted by densᵢ · Δh, as bioRad weights its per-profile `u`, `v`, `ff`, and `height`, times the hours each profile stands for. bioRad defines no nightly mean; the time weight matches how traffic is summed. `direction` comes from the mean of `u` and `v`, so it is the heading of the night's net flow. `ground_speed` is the mean of `ff`, which is larger than the speed of the net flow when birds at different heights fly different ways.
+
+### Flags
+
+Flagged nights stay in the output.
+
+- `gap_flag`: fewer than 60% of the expected profiles are present, or the night has fewer than two. The 60% is an assumption, not a published threshold. Expected profiles come from the night's own median interval, so the flag catches blocks of missing scans; losses spread evenly through the night stretch the median and can pass.
+- `rain_flag`: more than 25% of the night's profiles are rain-dominated. The 25% is an assumption.
+
+A profile is rain-dominated when, over its bins with a total reflectivity (`dbz_all`):
+
+- total reflectivity is at least 10 dB above bird reflectivity (`dbz`), summed as linear Z, so birds make up under 10% of the echo; and
+- the mean total reflectivity is at least 7 dBZ, about 0.1 mm/h of rain by Marshall and Palmer's Z = 200 R^1.6. Weak clear-air echo with no birds does not count as rain.
+
+Neither bioRad nor vol2bird publishes a rain threshold for profiles; vol2bird removes rain within each scan using correlation coefficient (`RHOHVMIN = 0.95`) and radial velocity spread (`STDEV_BIRD = 2.0`) before profiling, so rain left in `dbz_all` but not `dbz` is rain it set aside. Both numbers above are assumptions.
+
+Marshall, J. S., and Palmer, W. McK. (1948). The distribution of raindrops with size. *Journal of Meteorology* 5(4), 165-166.

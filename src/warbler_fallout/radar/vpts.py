@@ -79,6 +79,13 @@ class VptsHeaderError(Exception):
         self.header = header
 
 
+class VptsRowError(Exception):
+    def __init__(self, path: Path, line: int) -> None:
+        super().__init__(f"vpts: {path} line {line} does not have one cell per column")
+        self.path = path
+        self.line = line
+
+
 def recorded_source_files(out: Path) -> frozenset[str]:
     """The ``source_file`` of every row already in ``out``; empty when ``out`` does not exist."""
     if not out.exists():
@@ -91,6 +98,21 @@ def recorded_source_files(out: Path) -> frozenset[str]:
         _check_header(out, header)
         source_index = VPTS_COLUMNS.index("source_file")
         return frozenset(row[source_index] for row in reader)
+
+
+def read_rows(path: Path) -> Iterator[dict[str, str]]:
+    """Each row of a VPTS CSV 1.1 file, keyed by column.
+
+    @throws VptsHeaderError: ``path`` holds something other than VPTS CSV 1.1.
+    @throws VptsRowError: a row has more or fewer cells than the header.
+    """
+    with path.open(newline="") as handle:
+        reader = csv.reader(handle)
+        _check_header(path, next(reader, []))
+        for row in reader:
+            if len(row) != len(VPTS_COLUMNS):
+                raise VptsRowError(path, reader.line_num)
+            yield dict(zip(VPTS_COLUMNS, row, strict=True))
 
 
 def append_profile(out: Path, profile: Path, source_file: str) -> int:

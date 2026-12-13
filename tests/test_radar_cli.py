@@ -1,3 +1,4 @@
+import csv
 import logging
 import shutil
 from collections.abc import Mapping, Sequence
@@ -7,6 +8,7 @@ import pytest
 from radar_fakes import FakeArchive, RecordingSleep, december_archive, listing_url, object_url
 
 from warbler_fallout.cli import main
+from warbler_fallout.radar.vpts import VPTS_COLUMNS
 
 
 def _fetch_args(tmp_path: Path, start: str = "2024-12-21", end: str = "2024-12-21") -> list[str]:
@@ -172,3 +174,90 @@ def test_profile_command_reports_missing_docker(
     assert main(["radar", "profile", str(scan), "--out", str(tmp_path / "p.csv")]) == 1
 
     assert "the docker command was not found" in caplog.text
+
+
+_PROFILE_HEADER = ",".join(VPTS_COLUMNS)
+
+
+def _nights_args(profiles: Path, out: Path, end: str = "2024-05-16") -> list[str]:
+    return [
+        "radar",
+        "nights",
+        "--profiles",
+        str(profiles),
+        "--site",
+        "KMPX",
+        "--start",
+        "2024-05-15",
+        "--end",
+        end,
+        "--out",
+        str(out),
+    ]
+
+
+def _profile_line(stamp: str, height: str) -> str:
+    cells = dict.fromkeys(VPTS_COLUMNS, "") | {
+        "radar": "KMPX",
+        "datetime": stamp,
+        "height": height,
+        "dens": "100",
+        "ff": "10",
+    }
+    return ",".join(cells[column] for column in VPTS_COLUMNS)
+
+
+def test_nights_command_writes_one_row_per_night(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    profiles = tmp_path / "profiles.csv"
+    lines = [_PROFILE_HEADER]
+    for stamp in ("2024-05-16T02:00:00Z", "2024-05-16T02:10:00Z"):
+        lines += [_profile_line(stamp, "400.0"), _profile_line(stamp, "600.0")]
+    profiles.write_text("\n".join(lines) + "\n")
+    out = tmp_path / "output" / "nights.csv"
+
+    assert main(_nights_args(profiles, out)) == 0
+
+    with out.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [(row["night"], row["scans"], row["migration_traffic"]) for row in rows] == [
+        ("2024-05-15", "2", "240.0"),
+        ("2024-05-16", "0", ""),
+    ]
+    assert "2 nights written" in caplog.text
+    assert "2 flagged for gaps, 0 flagged for rain" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("content", "end"),
+    [
+        pytest.param(None, "2024-05-16", id="missing-profiles"),
+        pytest.param("not,a,vpts,header\n", "2024-05-16", id="wrong-header"),
+        pytest.param(_PROFILE_HEADER + "\nKMPX,too,short\n", "2024-05-16", id="short-row"),
+        pytest.param(_PROFILE_HEADER + "\n", "2024-05-14", id="end-before-start"),
+    ],
+)
+def test_nights_command_rejects_bad_input_without_writing(
+    tmp_path: Path, content: str | None, end: str
+) -> None:
+    profiles = tmp_path / "profiles.csv"
+    if content is not None:
+        profiles.write_text(content)
+    out = tmp_path / "nights.csv"
+
+    assert main(_nights_args(profiles, out, end)) == 2
+
+    assert not out.exists()
+
+
+def test_nights_command_refuses_to_overwrite_its_profiles(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles.csv"
+    profiles.write_text(_PROFILE_HEADER + "\n")
+    link = tmp_path / "link.csv"
+    link.symlink_to(profiles)
+
+    assert main(_nights_args(profiles, link)) == 2
+
+    assert profiles.read_text() == _PROFILE_HEADER + "\n"
