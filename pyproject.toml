@@ -1,0 +1,39 @@
+[project]
+name = "warbler-fallout"
+version = "0.1.0"
+description = "Warbler Fallout Forecast: the chance of a warbler fallout in the Minneapolis-St. Paul area, where birds will land, and which species"
+readme = "README.md"
+license = "PolyForm-Noncommercial-1.0.0"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+warbler-fallout = "warbler_fallout.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+  "mypy",
+  "pytest",
+  "ruff",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "DTZ", "S", "T20", "N"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
