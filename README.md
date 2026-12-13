@@ -30,6 +30,10 @@ uv run mypy
 uv run pytest
 ```
 
+## Method
+
+See [docs/method.md](docs/method.md).
+
 ## License
 
 Code: [PolyForm Noncommercial 1.0.0](LICENSE.md). Docs, figures, and data products: [CC BY-NC 4.0](LICENSE-CC-BY-NC.txt).
