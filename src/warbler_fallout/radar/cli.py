@@ -4,11 +4,24 @@ import argparse
 import csv
 import logging
 from collections import Counter
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from time import sleep
 
 from warbler_fallout.radar.archive import DownloadOutcome, ListingError, open_url
+from warbler_fallout.radar.backfill import (
+    ARCHIVE_LAG,
+    NIGHT_STEPS,
+    SEASONS,
+    BackfillPaths,
+    NightStatus,
+    backfill_nights,
+    ended_nights,
+    pending_nights,
+    season_nights,
+    write_run_log,
+    write_tables,
+)
 from warbler_fallout.radar.fetch import fetch_nights
 from warbler_fallout.radar.night import Night, nights_between
 from warbler_fallout.radar.profile import (
@@ -33,6 +46,8 @@ from warbler_fallout.radar.vpts import ProfileFormatError, VptsHeaderError, Vpts
 logger = logging.getLogger(__name__)
 
 DEFAULT_DATA_DIR = Path("data/nexrad")
+DEFAULT_BACKFILL_DIR = Path("output/radar")
+DEFAULT_WORKERS = 2
 
 
 def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -79,6 +94,60 @@ def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> N
     )
     nights.add_argument("--out", required=True, type=Path, help="CSV file to write")
     nights.set_defaults(handler=_run_nights)
+    _register_backfill(radar_commands)
+
+
+def _register_backfill(
+    radar_commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    backfill = radar_commands.add_parser(
+        "backfill",
+        help="fetch, profile, and summarize every night of migration seasons, resumably",
+    )
+    backfill.add_argument(
+        "--sites",
+        nargs="+",
+        type=str.upper,
+        choices=sorted(SITES),
+        default=sorted(SITES),
+        help="radars (default: all four)",
+    )
+    backfill.add_argument("--years", nargs="+", required=True, type=int, help="years to run")
+    backfill.add_argument(
+        "--season",
+        choices=[*(season.name for season in SEASONS), "both"],
+        default="both",
+        help="spring is April 15 to June 10, fall August 10 to October 15 (default: both)",
+    )
+    backfill.add_argument(
+        "--keep-scans", action="store_true", help="keep raw scans after a night is done"
+    )
+    backfill.add_argument(
+        "--workers",
+        type=_positive_int,
+        default=DEFAULT_WORKERS,
+        help=f"nights run at once (default: {DEFAULT_WORKERS})",
+    )
+    backfill.add_argument(
+        "--data-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help=f"folder for scans (default: {DEFAULT_DATA_DIR})",
+    )
+    backfill.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_BACKFILL_DIR,
+        help=f"folder for profiles, nightly tables, and run logs (default: {DEFAULT_BACKFILL_DIR})",
+    )
+    backfill.set_defaults(handler=_run_backfill)
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not a positive whole number")
+    return value
 
 
 def _run_fetch(args: argparse.Namespace) -> int:
@@ -201,3 +270,55 @@ def _write_nights(out: Path, summaries: tuple[NightSummary, ...]) -> None:
         writer = csv.DictWriter(handle, fieldnames=NIGHT_COLUMNS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(night_row(summary) for summary in summaries)
+
+
+def _run_backfill(args: argparse.Namespace) -> int:
+    seasons = [season for season in SEASONS if args.season in (season.name, "both")]
+    in_range = season_nights((SITES[site_id] for site_id in args.sites), args.years, seasons)
+    nights = ended_nights(in_range, datetime.now(UTC))
+    if len(nights) < len(in_range):
+        logger.info(
+            "radar backfill: leaving out %d nights that have not ended at least %d day(s) ago",
+            len(in_range) - len(nights),
+            ARCHIVE_LAG.days,
+        )
+    paths = BackfillPaths(scans=args.data_dir, out=args.out_dir)
+    return _backfill(nights, paths, keep_scans=args.keep_scans, workers=args.workers)
+
+
+def _backfill(
+    nights: tuple[Night, ...], paths: BackfillPaths, *, keep_scans: bool, workers: int
+) -> int:
+    started = datetime.now(UTC)
+    pending = pending_nights(nights, paths)
+    logger.info(
+        "radar backfill: %d nights in range, %d already done, %d to run",
+        len(nights),
+        len(nights) - len(pending),
+        len(pending),
+    )
+    if pending:
+        try:
+            ensure_image()
+        except DockerError as err:
+            logger.error("%s", err)
+            return 2
+    results = []
+    for result in backfill_nights(
+        pending, NIGHT_STEPS, paths, keep_scans=keep_scans, workers=workers
+    ):
+        results.append(result)
+        log = logger.error if result.status is NightStatus.FAILED else logger.info
+        log(
+            "radar backfill: [%d/%d] %s night of %s %s%s",
+            len(results),
+            len(pending),
+            result.night.site.id,
+            result.night.local_date,
+            "flagged" if result.is_flagged else result.status,
+            "".join(f"; {note}" for note in result.notes),
+        )
+    write_tables(paths, sorted({night.site.id for night in nights}))
+    run_log = write_run_log(paths.out, started, len(nights) - len(pending), results)
+    logger.info("radar backfill: run log in %s", run_log)
+    return 1 if any(result.status is NightStatus.FAILED for result in results) else 0

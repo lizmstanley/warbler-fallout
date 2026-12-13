@@ -1,0 +1,280 @@
+"""Fetch, profile, and summarize many radar nights, resuming where an earlier run stopped."""
+
+import csv
+import logging
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+from time import sleep
+
+from warbler_fallout.radar.archive import DownloadOutcome, ListingError, open_url
+from warbler_fallout.radar.fetch import fetch_nights
+from warbler_fallout.radar.night import Night, nights_between
+from warbler_fallout.radar.profile import ProfileOutcome, profile_scans
+from warbler_fallout.radar.sites import RadarSite
+from warbler_fallout.radar.summary import (
+    NIGHT_COLUMNS,
+    BinSpacingError,
+    DuplicateBinError,
+    NightSummary,
+    VptsValueError,
+    night_row,
+    summarize_night,
+    summarize_nights,
+)
+from warbler_fallout.radar.vol2bird import DockerError, run_vol2bird
+from warbler_fallout.radar.vpts import ProfileFormatError, VptsHeaderError, VptsRowError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Season:
+    name: str
+    first_month: int
+    first_day: int
+    last_month: int
+    last_day: int
+
+    def nights(self, site: RadarSite, year: int) -> Iterator[Night]:
+        first = date(year, self.first_month, self.first_day)
+        last = date(year, self.last_month, self.last_day)
+        return nights_between(site, first, last)
+
+
+SEASONS = (Season("spring", 4, 15, 6, 10), Season("fall", 8, 10, 10, 15))
+# A night is run only this long after it ends, so the archive holds all its scans. A night
+# run early would be marked done with its late scans missing, and never run again.
+ARCHIVE_LAG = timedelta(days=1)
+
+
+class ScanDownloadError(Exception):
+    def __init__(self, night: Night, failed: int) -> None:
+        super().__init__(
+            f"radar backfill: {failed} scans of {night.site.id} night of {night.local_date} "
+            "failed to download"
+        )
+        self.night = night
+        self.failed = failed
+
+
+_NIGHT_ERRORS = (
+    ListingError,
+    ScanDownloadError,
+    DockerError,
+    ProfileFormatError,
+    VptsHeaderError,
+    VptsRowError,
+    VptsValueError,
+    BinSpacingError,
+    DuplicateBinError,
+)
+
+type Fetcher = Callable[[Night, Path], tuple[Path, ...]]
+# Returns how many scans vol2bird made no profile from.
+type NightProfiler = Callable[[Sequence[Path], Path], int]
+type Summarizer = Callable[[Night, Path], NightSummary]
+
+
+@dataclass(frozen=True)
+class NightSteps:
+    fetch: Fetcher
+    profile: NightProfiler
+    summarize: Summarizer
+
+
+@dataclass(frozen=True)
+class BackfillPaths:
+    scans: Path
+    out: Path
+
+    def profiles(self, night: Night) -> Path:
+        return self.out / night.site.id / "profiles" / f"{night.local_date}.csv"
+
+    def done_marker(self, night: Night) -> Path:
+        """The night's summary row; its presence marks the night done."""
+        return self.out / night.site.id / "done" / f"{night.local_date}.csv"
+
+    def table(self, site_id: str) -> Path:
+        return self.out / site_id / "nights.csv"
+
+
+class NightStatus(StrEnum):
+    DONE = "done"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class NightResult:
+    night: Night
+    status: NightStatus
+    notes: tuple[str, ...] = ()
+
+    @property
+    def is_flagged(self) -> bool:
+        return self.status is NightStatus.DONE and bool(self.notes)
+
+
+def season_nights(
+    sites: Iterable[RadarSite], years: Iterable[int], seasons: Iterable[Season]
+) -> tuple[Night, ...]:
+    """Each night of each season, year, and site, once, by site then date."""
+    nights = {
+        night
+        for site in sites
+        for year in years
+        for season in seasons
+        for night in season.nights(site, year)
+    }
+    return tuple(sorted(nights, key=lambda night: (night.site.id, night.local_date)))
+
+
+def ended_nights(nights: Iterable[Night], now: datetime) -> tuple[Night, ...]:
+    """The nights that ended at least ``ARCHIVE_LAG`` before ``now``."""
+    return tuple(night for night in nights if night.end + ARCHIVE_LAG <= now)
+
+
+def pending_nights(nights: Sequence[Night], paths: BackfillPaths) -> tuple[Night, ...]:
+    return tuple(night for night in nights if not paths.done_marker(night).exists())
+
+
+def backfill_nights(
+    nights: Sequence[Night],
+    steps: NightSteps,
+    paths: BackfillPaths,
+    *,
+    keep_scans: bool,
+    workers: int,
+) -> Iterator[NightResult]:
+    """Run each night on one of ``workers`` threads, yielding results as nights finish.
+
+    An error or interrupt cancels the nights not yet started; nights in progress finish.
+    """
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(backfill_night, night, steps, paths, keep_scans=keep_scans)
+            for night in nights
+        ]
+        try:
+            for future in as_completed(futures):
+                yield future.result()
+        finally:
+            pool.shutdown(cancel_futures=True)
+
+
+def backfill_night(
+    night: Night, steps: NightSteps, paths: BackfillPaths, *, keep_scans: bool
+) -> NightResult:
+    """Fetch, profile, and summarize one night, then mark it done.
+
+    A failed step leaves no done marker, so the next run retries the night. Scans stay on
+    disk until the night is done, so a retry profiles only the scans not yet in its profiles.
+    """
+    profiles = paths.profiles(night)
+    try:
+        scans = steps.fetch(night, paths.scans)
+        unprofiled = steps.profile(scans, profiles) if scans else 0
+        summary = steps.summarize(night, profiles)
+    except _NIGHT_ERRORS as err:
+        return NightResult(night, NightStatus.FAILED, (str(err),))
+    _write_rows(paths.done_marker(night), [night_row(summary)])
+    if not keep_scans:
+        for scan in scans:
+            scan.unlink(missing_ok=True)
+    return NightResult(night, NightStatus.DONE, _notes(summary, unprofiled))
+
+
+def write_tables(paths: BackfillPaths, site_ids: Iterable[str]) -> None:
+    """Rewrite each site's nightly table from every night it has marked done."""
+    for site_id in site_ids:
+        markers = sorted((paths.out / site_id / "done").glob("*.csv"))
+        if markers:
+            _write_rows(paths.table(site_id), [row for m in markers for row in _read_rows(m)])
+
+
+def write_run_log(
+    out: Path, started: datetime, already_done: int, results: Sequence[NightResult]
+) -> Path:
+    """A short log of the run: counts, then each flagged or failed night with its reasons."""
+    done = [result for result in results if result.status is NightStatus.DONE]
+    lines = [
+        f"radar backfill started {started:%Y-%m-%dT%H:%M:%SZ}",
+        f"{len(done)} done ({sum(r.is_flagged for r in done)} flagged), "
+        f"{already_done} already done, "
+        f"{sum(r.status is NightStatus.FAILED for r in results)} failed",
+        *(
+            f"{r.night.site.id} {r.night.local_date} "
+            f"{'flagged' if r.status is NightStatus.DONE else r.status}: {'; '.join(r.notes)}"
+            for r in sorted(results, key=lambda r: (r.night.site.id, r.night.local_date))
+            if r.notes
+        ),
+    ]
+    log = out / f"backfill-{started:%Y%m%dT%H%M%SZ}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join(lines) + "\n")
+    return log
+
+
+def fetch_night(night: Night, data_dir: Path) -> tuple[Path, ...]:
+    """Download the night's scans and return where each one is saved.
+
+    @throws ListingError: an archive day folder could not be listed.
+    @throws ScanDownloadError: a scan failed to download.
+    """
+    results = tuple(fetch_nights((night,), data_dir, open_url, sleep))
+    failed = sum(result.outcome is DownloadOutcome.FAILED for result in results)
+    if failed:
+        raise ScanDownloadError(night, failed)
+    return tuple(result.scan.local_path(data_dir) for result in results)
+
+
+def profile_night(scans: Sequence[Path], out: Path) -> int:
+    return sum(
+        result.outcome is ProfileOutcome.FAILED
+        for result in profile_scans(scans, out, run_vol2bird)
+    )
+
+
+def summarize_night_profiles(night: Night, profiles: Path) -> NightSummary:
+    if not profiles.exists():
+        return summarize_night(night, ())
+    (summary,) = summarize_nights(profiles, night.site, night.local_date, night.local_date)
+    return summary
+
+
+NIGHT_STEPS = NightSteps(fetch_night, profile_night, summarize_night_profiles)
+
+
+def _notes(summary: NightSummary, unprofiled: int) -> tuple[str, ...]:
+    notes = []
+    if summary.is_gappy:
+        expected = _count(summary.expected_scans)
+        notes.append(f"gap: {summary.scans} of about {expected} expected scans")
+    if summary.is_rainy:
+        notes.append(f"rain: {summary.rain_scans} of {summary.scans} scans rain-dominated")
+    if unprofiled:
+        notes.append(f"vol2bird made no profile from {unprofiled} scans")
+    return tuple(notes)
+
+
+def _count(value: float | None) -> str:
+    return "?" if value is None else str(round(value))
+
+
+def _read_rows(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _write_rows(path: Path, rows: Sequence[dict[str, str]]) -> None:
+    """Write through a temporary file so a reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.part")
+    with partial.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=NIGHT_COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    partial.replace(path)
