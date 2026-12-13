@@ -124,3 +124,72 @@ def test_append_profile_prefers_the_node_identifier_for_radar(tmp_path: Path) ->
     append_profile(out, profile, SCAN)
 
     assert {row["radar"] for row in _rows(out)} == {"usmpx"}
+
+
+def _with_nominal_time(tmp_path: Path, date: bytes, time: bytes) -> Path:
+    profile = tmp_path / "profile.h5"
+    shutil.copy(FIXTURE, profile)
+    with h5py.File(profile, "r+") as handle:
+        handle["what"].attrs["date"] = date
+        handle["what"].attrs["time"] = time
+    return profile
+
+
+@pytest.mark.parametrize(
+    ("date", "time", "expected"),
+    [
+        pytest.param(b"20240516", b"040460", "2024-05-16T04:05:00Z", id="next-minute"),
+        pytest.param(b"20240416", b"235960", "2024-04-17T00:00:00Z", id="next-day"),
+    ],
+)
+def test_append_profile_carries_second_60_into_the_next_minute(
+    tmp_path: Path, date: bytes, time: bytes, expected: str
+) -> None:
+    out = tmp_path / "profiles.csv"
+
+    append_profile(out, _with_nominal_time(tmp_path, date, time), SCAN)
+
+    assert {row["datetime"] for row in _rows(out)} == {expected}
+
+
+@pytest.mark.parametrize(
+    ("date", "time"),
+    [
+        pytest.param(b"20240516", b"040461", id="second-61"),
+        pytest.param(b"20240532", b"040448", id="day-32"),
+        pytest.param(b"20240516", b"0404", id="short"),
+    ],
+)
+def test_append_profile_names_an_invalid_nominal_time(
+    tmp_path: Path, date: bytes, time: bytes
+) -> None:
+    out = tmp_path / "profiles.csv"
+
+    with pytest.raises(ProfileFormatError, match="lacks a valid nominal time"):
+        append_profile(out, _with_nominal_time(tmp_path, date, time), SCAN)
+
+    assert not out.exists()
+
+
+def test_append_profile_refuses_a_truncated_profile(tmp_path: Path) -> None:
+    profile = tmp_path / "profile.h5"
+    profile.write_bytes(FIXTURE.read_bytes()[:4096])
+    out = tmp_path / "profiles.csv"
+
+    with pytest.raises(ProfileFormatError, match="lacks a readable ODIM HDF5 profile"):
+        append_profile(out, profile, SCAN)
+
+    assert not out.exists()
+
+
+def test_append_profile_refuses_a_quantity_without_its_gain(tmp_path: Path) -> None:
+    profile = tmp_path / "profile.h5"
+    shutil.copy(FIXTURE, profile)
+    with h5py.File(profile, "r+") as handle:
+        del handle["dataset1"]["data1"]["what"].attrs["gain"]
+    out = tmp_path / "profiles.csv"
+
+    with pytest.raises(ProfileFormatError, match="lacks a readable ODIM HDF5 profile"):
+        append_profile(out, profile, SCAN)
+
+    assert not out.exists()

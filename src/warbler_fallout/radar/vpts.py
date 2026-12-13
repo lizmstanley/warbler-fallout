@@ -3,8 +3,9 @@
 import csv
 import io
 import math
+import re
 from collections.abc import Iterator, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import h5py
@@ -63,6 +64,8 @@ _INTEGER_COLUMNS = frozenset({"n", "n_dbz", "n_all", "n_dbz_all"})
 # vol2bird adds the antenna height to each gate's height, so its bins count from sea level:
 # at KMPX (antenna 288 m) the 0-200 m bin is always empty.
 _HEIGHT_REFERENCE = "sea"
+# vol2bird can stamp second 60 (seen on KMPX 2024-04-16), which datetime cannot hold.
+_NOMINAL_TIME = re.compile(r"(?P<minute>[0-9]{12})(?P<second>[0-5][0-9]|60)")
 
 
 class ProfileFormatError(Exception):
@@ -153,9 +156,13 @@ def _check_header(out: Path, header: list[str]) -> None:
 
 
 def _profile_rows(path: Path, source_file: str) -> Iterator[dict[str, str]]:
-    with h5py.File(path, "r") as profile:
-        constants = _constant_columns(path, profile, source_file)
-        columns = _quantity_columns(path, profile)
+    try:
+        with h5py.File(path, "r") as profile:
+            constants = _constant_columns(path, profile, source_file)
+            columns = _quantity_columns(path, profile)
+    # h5py raises OSError on a file it cannot open and KeyError on a missing group or attribute.
+    except (OSError, KeyError) as err:
+        raise ProfileFormatError(path, f"a readable ODIM HDF5 profile ({err})") from err
     for index in range(len(columns["height"])):
         yield constants | {name: values[index] for name, values in columns.items()}
 
@@ -164,8 +171,7 @@ def _constant_columns(path: Path, profile: h5py.File, source_file: str) -> dict[
     what = _attributes(path, profile, "what")
     where = _attributes(path, profile, "where")
     how = _attributes(path, profile, "how")
-    stamp = f"{_text(path, what, 'date')}{_text(path, what, 'time')}"
-    nominal = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+    nominal = _nominal_time(path, f"{_text(path, what, 'date')}{_text(path, what, 'time')}")
     return {
         "radar": _radar_id(path, _text(path, what, "source")),
         "datetime": nominal.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -179,6 +185,20 @@ def _constant_columns(path: Path, profile: h5py.File, source_file: str) -> dict[
         "radar_wavelength": _number(_attribute(path, how, "wavelength")),
         "source_file": source_file,
     }
+
+
+def _nominal_time(path: Path, stamp: str) -> datetime:
+    invalid = ProfileFormatError(
+        path, f"a valid nominal time in what/date and what/time, not {stamp}"
+    )
+    parts = _NOMINAL_TIME.fullmatch(stamp)
+    if parts is None:
+        raise invalid
+    try:
+        minute = datetime.strptime(parts["minute"], "%Y%m%d%H%M").replace(tzinfo=UTC)
+    except ValueError as err:
+        raise invalid from err
+    return minute + timedelta(seconds=int(parts["second"]))
 
 
 def _quantity_columns(path: Path, profile: h5py.File) -> dict[str, list[str]]:

@@ -1,5 +1,6 @@
 import csv
 import threading
+import time
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -99,15 +100,16 @@ def _run(
     keep_scans: bool = False,
     workers: int = 2,
 ) -> list[NightResult]:
-    return list(
-        backfill_nights(
-            pending_nights(nights, paths),
-            stub.steps(),
-            paths,
-            keep_scans=keep_scans,
-            workers=workers,
-        )
+    results: list[NightResult] = []
+    backfill_nights(
+        pending_nights(nights, paths),
+        stub.steps(),
+        paths,
+        keep_scans=keep_scans,
+        workers=workers,
+        on_result=results.append,
     )
+    return results
 
 
 def test_resume_skips_nights_already_done(tmp_path: Path) -> None:
@@ -160,9 +162,36 @@ def test_an_unexpected_error_cancels_nights_not_yet_started(tmp_path: Path) -> N
 
     steps = NightSteps(failing_fetch, stub.profile, stub.summarize)
     with pytest.raises(OSError, match="disk full"):
-        list(backfill_nights(nights, steps, _paths(tmp_path), keep_scans=False, workers=1))
+        backfill_nights(
+            nights, steps, _paths(tmp_path), keep_scans=False, workers=1, on_result=print
+        )
 
     assert sum(stub.fetched.values()) < 20
+
+
+def test_a_night_still_running_when_another_raises_is_passed_on(tmp_path: Path) -> None:
+    stub = StubSteps()
+    paths = _paths(tmp_path)
+    nights = _nights(14, 15, 16, 17)
+    second_started = threading.Event()
+
+    def fetch(night: Night, data_dir: Path) -> tuple[Path, ...]:
+        if night.local_date != date(2024, 5, 15):
+            second_started.wait(timeout=5)
+            raise OSError("disk full")
+        second_started.set()
+        time.sleep(0.2)
+        return stub.fetch(night, data_dir)
+
+    steps = NightSteps(fetch, stub.profile, stub.summarize)
+    results: list[NightResult] = []
+    with pytest.raises(OSError, match="disk full"):
+        backfill_nights(nights, steps, paths, keep_scans=False, workers=2, on_result=results.append)
+
+    assert [(r.night.local_date, r.status) for r in results] == [
+        (date(2024, 5, 15), NightStatus.DONE)
+    ]
+    assert list(stub.fetched) == [("KMPX", date(2024, 5, 15))]
 
 
 def test_ended_nights_keeps_a_night_once_it_ended_a_day_ago() -> None:
@@ -235,7 +264,7 @@ def test_run_log_counts_nights_and_gives_reasons(tmp_path: Path) -> None:
         _nights(14, 15), StubSteps(fail_fetch=[date(2024, 5, 15)], expected_scans=85.0), paths
     )
 
-    log = write_run_log(paths.out, datetime(2026, 12, 13, 20, 0, tzinfo=UTC), 3, results)
+    log = write_run_log(paths.out, datetime(2026, 12, 13, 20, 0, tzinfo=UTC), 3, 2, results)
 
     assert log.name == "backfill-20261213T200000Z.log"
     lines = log.read_text().splitlines()
@@ -323,6 +352,51 @@ def test_backfill_command_exits_nonzero_when_a_night_fails(
 
     assert exit_code == 1
     assert len((tmp_path / "out" / "KMPX" / "nights.csv").read_text().splitlines()) == 57
+
+
+def test_backfill_command_writes_run_log_when_an_unexpected_error_stops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = StubSteps(fail_fetch=[date(2024, 4, 16)])
+
+    def fetch_until_disk_full(night: Night, data_dir: Path) -> tuple[Path, ...]:
+        if night.local_date >= date(2024, 4, 18):
+            raise OSError("disk full")
+        return stub.fetch(night, data_dir)
+
+    steps = NightSteps(fetch_until_disk_full, stub.profile, stub.summarize)
+    monkeypatch.setattr("warbler_fallout.radar.cli.NIGHT_STEPS", steps)
+    monkeypatch.setattr("warbler_fallout.radar.cli.ensure_image", lambda: None)
+    out = tmp_path / "out"
+
+    with pytest.raises(OSError, match="disk full"):
+        main(
+            [
+                "radar",
+                "backfill",
+                "--sites",
+                "KMPX",
+                "--years",
+                "2024",
+                "--season",
+                "spring",
+                "--workers",
+                "1",
+                "--data-dir",
+                str(tmp_path / "scans"),
+                "--out-dir",
+                str(out),
+            ]
+        )
+
+    (log,) = out.glob("backfill-*.log")
+    lines = log.read_text().splitlines()
+    assert lines[1:] == [
+        "2 done (0 flagged), 0 already done, 1 failed",
+        "stopped early: 54 nights not run",
+        "KMPX 2024-04-16 failed: radar backfill: 3 scans of KMPX night of 2024-04-16 failed "
+        "to download",
+    ]
 
 
 def test_backfill_command_rejects_zero_workers(tmp_path: Path) -> None:

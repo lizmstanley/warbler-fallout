@@ -48,7 +48,7 @@ uv run warbler-fallout radar profile data/nexrad/KMPX/2024/05/16 --out output/pr
 - Arguments: scan files, used as given, or folders, searched for volume scans (`_MDM` metadata files are skipped).
 - `--out`: a [VPTS CSV 1.1](https://aloftdata.eu/vpts-csv/) file, one row per scan and altitude bin. New rows are appended. A scan whose file name is already in the file is skipped, so rerunning a night adds only new scans.
 
-Needs Docker and nothing else. The command runs [vol2bird](https://github.com/adokter/vol2bird) (Dokter et al. 2011, MIT license) from the `adokter/vol2bird` image, pinned by digest (vol2bird 0.5.0), with its default settings. The first run pulls the image. One container runs per folder of scans, with no network. A scan vol2bird cannot profile is reported, the rest continue, and the command exits with status 1. See [docs/method.md](docs/method.md#birds-aloft) for the columns.
+Needs Docker and nothing else. The command runs [vol2bird](https://github.com/adokter/vol2bird) (Dokter et al. 2011, MIT license) from the `adokter/vol2bird` image, pinned by digest (vol2bird 0.5.0), with its default settings. The first run pulls the image. One container runs per folder of scans, with no network. A scan vol2bird cannot profile, or whose profile cannot be read as rows, is reported, the rest continue, and the command exits with status 1. See [docs/method.md](docs/method.md#birds-aloft) for the columns.
 
 ## Radar nights
 
@@ -87,9 +87,9 @@ Each radar-night runs `radar fetch`, `radar profile`, and `radar nights` for tha
 - `<SITE>/done/<night>.csv`: the night's summary row. Its presence marks the night done.
 - `<SITE>/nights.csv`: every done night of the radar, one row each, rebuilt at the end of each run.
 
-Stop the command at any time with Ctrl-C and run it again: nights not yet started are cancelled, done nights are skipped, and a night cut off partway keeps its downloaded scans and profiles. A night that fails (a scan that will not download, a listing that fails, Docker trouble) gets no done marker and runs again next time; its scans stay on disk. A night with gaps, mostly rain, or scans vol2bird could not profile is done but flagged. A stopped run writes no table or run log; the next run writes both.
+Stop the command at any time with Ctrl-C and run it again: nights not yet started are cancelled, done nights are skipped, and a night cut off partway keeps its downloaded scans and profiles. A night that fails (a scan that will not download, a listing that fails, Docker trouble) gets no done marker and runs again next time; its scans stay on disk. A night with gaps, mostly rain, or scans with no profile is done but flagged. A stopped run writes its run log but no table; the next run writes the table.
 
-Each run writes `backfill-<UTC start>.log` to `--out-dir`: how many nights were done, flagged, already done, and failed, then one line per flagged or failed night with the reason. The command exits with status 1 if any night failed. If nights are pending and Docker is not available, it exits with status 2 before any night runs and writes no log.
+Each run writes `backfill-<UTC start>.log` to `--out-dir`: how many nights were done, flagged, already done, and failed, how many were not run if the run stopped early, then one line per flagged or failed night with the reason. The command exits with status 1 if any night failed. If nights are pending and Docker is not available, it exits with status 2 before any night runs and writes no log.
 
 Nights that have not ended at least a day ago are left out, so the archive holds all their scans before a night is marked done.
 

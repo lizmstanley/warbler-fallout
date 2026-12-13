@@ -3,7 +3,7 @@
 import csv
 import logging
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -26,7 +26,7 @@ from warbler_fallout.radar.summary import (
     summarize_nights,
 )
 from warbler_fallout.radar.vol2bird import DockerError, run_vol2bird
-from warbler_fallout.radar.vpts import ProfileFormatError, VptsHeaderError, VptsRowError
+from warbler_fallout.radar.vpts import VptsHeaderError, VptsRowError
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,6 @@ _NIGHT_ERRORS = (
     ListingError,
     ScanDownloadError,
     DockerError,
-    ProfileFormatError,
     VptsHeaderError,
     VptsRowError,
     VptsValueError,
@@ -74,7 +73,7 @@ _NIGHT_ERRORS = (
 )
 
 type Fetcher = Callable[[Night, Path], tuple[Path, ...]]
-# Returns how many scans vol2bird made no profile from.
+# Returns how many scans have no profile.
 type NightProfiler = Callable[[Sequence[Path], Path], int]
 type Summarizer = Callable[[Night, Path], NightSummary]
 
@@ -148,21 +147,32 @@ def backfill_nights(
     *,
     keep_scans: bool,
     workers: int,
-) -> Iterator[NightResult]:
-    """Run each night on one of ``workers`` threads, yielding results as nights finish.
+    on_result: Callable[[NightResult], None],
+) -> None:
+    """Run each night on one of ``workers`` threads, passing each result to ``on_result``.
 
-    An error or interrupt cancels the nights not yet started; nights in progress finish.
+    An error or interrupt cancels the nights not yet started; nights in progress finish and
+    their results are passed on before the error propagates.
     """
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
             pool.submit(backfill_night, night, steps, paths, keep_scans=keep_scans)
             for night in nights
         ]
+        passed_on: set[Future[NightResult]] = set()
         try:
             for future in as_completed(futures):
-                yield future.result()
+                passed_on.add(future)
+                on_result(future.result())
         finally:
             pool.shutdown(cancel_futures=True)
+            for future in futures:
+                if future not in passed_on and _finished_cleanly(future):
+                    on_result(future.result())
+
+
+def _finished_cleanly(future: Future[NightResult]) -> bool:
+    return future.done() and not future.cancelled() and future.exception() is None
 
 
 def backfill_night(
@@ -196,15 +206,20 @@ def write_tables(paths: BackfillPaths, site_ids: Iterable[str]) -> None:
 
 
 def write_run_log(
-    out: Path, started: datetime, already_done: int, results: Sequence[NightResult]
+    out: Path, started: datetime, already_done: int, to_run: int, results: Sequence[NightResult]
 ) -> Path:
-    """A short log of the run: counts, then each flagged or failed night with its reasons."""
+    """A short log of the run: counts, then each flagged or failed night with its reasons.
+
+    @param to_run: how many nights the run set out to run; fewer results mean it stopped early.
+    """
     done = [result for result in results if result.status is NightStatus.DONE]
+    not_run = to_run - len(results)
     lines = [
         f"radar backfill started {started:%Y-%m-%dT%H:%M:%SZ}",
         f"{len(done)} done ({sum(r.is_flagged for r in done)} flagged), "
         f"{already_done} already done, "
         f"{sum(r.status is NightStatus.FAILED for r in results)} failed",
+        *([f"stopped early: {not_run} nights not run"] if not_run else []),
         *(
             f"{r.night.site.id} {r.night.local_date} "
             f"{'flagged' if r.status is NightStatus.DONE else r.status}: {'; '.join(r.notes)}"
@@ -256,7 +271,7 @@ def _notes(summary: NightSummary, unprofiled: int) -> tuple[str, ...]:
     if summary.is_rainy:
         notes.append(f"rain: {summary.rain_scans} of {summary.scans} scans rain-dominated")
     if unprofiled:
-        notes.append(f"vol2bird made no profile from {unprofiled} scans")
+        notes.append(f"no profile from {unprofiled} scans")
     return tuple(notes)
 
 

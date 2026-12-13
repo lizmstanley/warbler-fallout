@@ -139,7 +139,7 @@ def test_profile_command_exits_nonzero_when_a_scan_has_no_profile(
         == 1
     )
 
-    assert "vol2bird made no profile from" in caplog.text
+    assert "radar profile: no profile from" in caplog.text
     assert len(out.read_text().splitlines()) == 26
 
 

@@ -1,5 +1,6 @@
 """Turn local volume scans into VPTS CSV vertical profiles of birds aloft."""
 
+import logging
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -8,7 +9,9 @@ from itertools import groupby
 from pathlib import Path
 
 from warbler_fallout.radar.archive import VOLUME_SCAN_NAME
-from warbler_fallout.radar.vpts import append_profile, recorded_source_files
+from warbler_fallout.radar.vpts import ProfileFormatError, append_profile, recorded_source_files
+
+logger = logging.getLogger(__name__)
 
 type Profiler = Callable[[Path, Sequence[str], Path], Mapping[str, Path]]
 
@@ -60,7 +63,8 @@ def find_scans(paths: Iterable[Path]) -> tuple[Path, ...]:
 def profile_scans(scans: Sequence[Path], out: Path, profiler: Profiler) -> Iterator[ProfileResult]:
     """Profile each scan not yet in ``out`` and append its rows, one profiler run per folder.
 
-    A scan counts as present when a row in ``out`` names its file.
+    A scan counts as present when a row in ``out`` names its file. A scan fails when vol2bird
+    makes no profile from it or its profile cannot be converted to rows.
     """
     recorded = recorded_source_files(out)
     pending = []
@@ -83,5 +87,10 @@ def _profile_folder(
             if profile is None:
                 yield ProfileResult(scan, ProfileOutcome.FAILED)
                 continue
-            rows = append_profile(out, profile, scan.name)
+            try:
+                rows = append_profile(out, profile, scan.name)
+            except ProfileFormatError as err:
+                logger.warning("%s", err)
+                yield ProfileResult(scan, ProfileOutcome.FAILED)
+                continue
             yield ProfileResult(scan, ProfileOutcome.PROFILED, rows)

@@ -14,6 +14,7 @@ from warbler_fallout.radar.backfill import (
     NIGHT_STEPS,
     SEASONS,
     BackfillPaths,
+    NightResult,
     NightStatus,
     backfill_nights,
     ended_nights,
@@ -41,7 +42,7 @@ from warbler_fallout.radar.summary import (
     summarize_nights,
 )
 from warbler_fallout.radar.vol2bird import DockerError, ensure_image, run_vol2bird
-from warbler_fallout.radar.vpts import ProfileFormatError, VptsHeaderError, VptsRowError
+from warbler_fallout.radar.vpts import VptsHeaderError, VptsRowError
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +198,7 @@ def _run_profile(args: argparse.Namespace) -> int:
     except (ScanPathNotFoundError, VptsHeaderError) as err:
         logger.error("%s", err)
         return 2
-    except (DockerError, ProfileFormatError) as err:
+    except DockerError as err:
         logger.error("%s; scans profiled before this are kept in %s", err, out)
         return 1
     if not scans:
@@ -224,7 +225,7 @@ def _profile(scans: tuple[Path, ...], out: Path) -> tuple[Counter[ProfileOutcome
         tallies[result.outcome] += 1
         rows += result.rows
         if result.outcome is ProfileOutcome.FAILED:
-            logger.error("radar profile: vol2bird made no profile from %s", result.scan)
+            logger.error("radar profile: no profile from %s", result.scan)
     return tallies, rows
 
 
@@ -303,22 +304,33 @@ def _backfill(
         except DockerError as err:
             logger.error("%s", err)
             return 2
-    results = []
-    for result in backfill_nights(
-        pending, NIGHT_STEPS, paths, keep_scans=keep_scans, workers=workers
-    ):
+    results: list[NightResult] = []
+
+    def record(result: NightResult) -> None:
         results.append(result)
-        log = logger.error if result.status is NightStatus.FAILED else logger.info
-        log(
-            "radar backfill: [%d/%d] %s night of %s %s%s",
-            len(results),
-            len(pending),
-            result.night.site.id,
-            result.night.local_date,
-            "flagged" if result.is_flagged else result.status,
-            "".join(f"; {note}" for note in result.notes),
+        _report_result(result, len(results), len(pending))
+
+    try:
+        backfill_nights(
+            pending, NIGHT_STEPS, paths, keep_scans=keep_scans, workers=workers, on_result=record
         )
-    write_tables(paths, sorted({night.site.id for night in nights}))
-    run_log = write_run_log(paths.out, started, len(nights) - len(pending), results)
-    logger.info("radar backfill: run log in %s", run_log)
+        write_tables(paths, sorted({night.site.id for night in nights}))
+    finally:
+        run_log = write_run_log(
+            paths.out, started, len(nights) - len(pending), len(pending), results
+        )
+        logger.info("radar backfill: run log in %s", run_log)
     return 1 if any(result.status is NightStatus.FAILED for result in results) else 0
+
+
+def _report_result(result: NightResult, position: int, total: int) -> None:
+    log = logger.error if result.status is NightStatus.FAILED else logger.info
+    log(
+        "radar backfill: [%d/%d] %s night of %s %s%s",
+        position,
+        total,
+        result.night.site.id,
+        result.night.local_date,
+        "flagged" if result.is_flagged else result.status,
+        "".join(f"; {note}" for note in result.notes),
+    )
