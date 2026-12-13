@@ -1,0 +1,232 @@
+"""vol2bird vertical profiles as VPTS CSV 1.1 rows (https://aloftdata.eu/vpts-csv/)."""
+
+import csv
+import io
+import math
+from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+VPTS_COLUMNS = (
+    "radar",
+    "datetime",
+    "height",
+    "height_reference",
+    "u",
+    "v",
+    "w",
+    "ff",
+    "dd",
+    "sd_vvp",
+    "gap",
+    "eta",
+    "dens",
+    "dbz",
+    "dbz_all",
+    "n",
+    "n_dbz",
+    "n_all",
+    "n_dbz_all",
+    "rcs",
+    "sd_vvp_threshold",
+    "vcp",
+    "radar_latitude",
+    "radar_longitude",
+    "radar_height",
+    "radar_wavelength",
+    "source_file",
+)
+
+# VPTS column -> ODIM quantity in a vol2bird profile.
+_PROFILE_QUANTITIES = {
+    "height": "HGHT",
+    "u": "u",
+    "v": "v",
+    "w": "w",
+    "ff": "ff",
+    "dd": "dd",
+    "sd_vvp": "sd_vvp",
+    "gap": "gap",
+    "eta": "eta",
+    "dens": "dens",
+    "dbz": "dbz",
+    "dbz_all": "DBZH",
+    "n": "n",
+    "n_dbz": "n_dbz",
+    "n_all": "n_all",
+    "n_dbz_all": "n_dbz_all",
+}
+_INTEGER_COLUMNS = frozenset({"n", "n_dbz", "n_all", "n_dbz_all"})
+# vol2bird adds the antenna height to each gate's height, so its bins count from sea level:
+# at KMPX (antenna 288 m) the 0-200 m bin is always empty.
+_HEIGHT_REFERENCE = "sea"
+
+
+class ProfileFormatError(Exception):
+    def __init__(self, path: Path, missing: str) -> None:
+        super().__init__(f"vpts: profile {path} lacks {missing}")
+        self.path = path
+        self.missing = missing
+
+
+class VptsHeaderError(Exception):
+    def __init__(self, path: Path, header: list[str]) -> None:
+        super().__init__(f"vpts: {path} does not start with the VPTS CSV 1.1 header")
+        self.path = path
+        self.header = header
+
+
+def recorded_source_files(out: Path) -> frozenset[str]:
+    """The ``source_file`` of every row already in ``out``; empty when ``out`` does not exist."""
+    if not out.exists():
+        return frozenset()
+    with out.open(newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if header is None:
+            return frozenset()
+        _check_header(out, header)
+        source_index = VPTS_COLUMNS.index("source_file")
+        return frozenset(row[source_index] for row in reader)
+
+
+def append_profile(out: Path, profile: Path, source_file: str) -> int:
+    """Append one row per altitude bin of a vol2bird ODIM HDF5 ``profile`` to ``out``.
+
+    @param source_file: the ``source_file`` value, the scan's file name.
+    @returns: the number of rows written.
+    @throws ProfileFormatError: the profile lacks a quantity or attribute VPTS needs.
+    @throws VptsHeaderError: ``out`` holds something other than VPTS CSV 1.1.
+    """
+    rows = list(_profile_rows(profile, source_file))
+    buffer = io.StringIO()
+    csv.DictWriter(buffer, fieldnames=VPTS_COLUMNS, lineterminator="\n").writerows(rows)
+    needs_header = not _has_header(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("a", newline="") as handle:
+        if needs_header:
+            handle.write(",".join(VPTS_COLUMNS) + "\n")
+        # One write per scan, so an interrupted run leaves whole scans.
+        handle.write(buffer.getvalue())
+    return len(rows)
+
+
+def _has_header(out: Path) -> bool:
+    if not out.exists():
+        return False
+    with out.open(newline="") as handle:
+        header = next(csv.reader(handle), None)
+    if header is None:
+        return False
+    _check_header(out, header)
+    return True
+
+
+def _check_header(out: Path, header: list[str]) -> None:
+    if tuple(header) != VPTS_COLUMNS:
+        raise VptsHeaderError(out, header)
+
+
+def _profile_rows(path: Path, source_file: str) -> Iterator[dict[str, str]]:
+    with h5py.File(path, "r") as profile:
+        constants = _constant_columns(path, profile, source_file)
+        columns = _quantity_columns(path, profile)
+    for index in range(len(columns["height"])):
+        yield constants | {name: values[index] for name, values in columns.items()}
+
+
+def _constant_columns(path: Path, profile: h5py.File, source_file: str) -> dict[str, str]:
+    what = _attributes(path, profile, "what")
+    where = _attributes(path, profile, "where")
+    how = _attributes(path, profile, "how")
+    stamp = f"{_text(path, what, 'date')}{_text(path, what, 'time')}"
+    nominal = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+    return {
+        "radar": _radar_id(path, _text(path, what, "source")),
+        "datetime": nominal.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "height_reference": _HEIGHT_REFERENCE,
+        "rcs": _number(_attribute(path, how, "rcs_bird")),
+        "sd_vvp_threshold": _number(_attribute(path, how, "sd_vvp_thresh")),
+        "vcp": str(int(_attribute(path, how, "vcp"))),
+        "radar_latitude": _number(_attribute(path, where, "lat")),
+        "radar_longitude": _number(_attribute(path, where, "lon")),
+        "radar_height": _number(_attribute(path, where, "height")),
+        "radar_wavelength": _number(_attribute(path, how, "wavelength")),
+        "source_file": source_file,
+    }
+
+
+def _quantity_columns(path: Path, profile: h5py.File) -> dict[str, list[str]]:
+    by_quantity: dict[str, h5py.Group] = {}
+    for name, group in profile["dataset1"].items():
+        if name.startswith("data"):
+            by_quantity[_text(path, group["what"].attrs, "quantity")] = group
+    columns: dict[str, list[str]] = {}
+    for column, quantity in _PROFILE_QUANTITIES.items():
+        group = by_quantity.get(quantity)
+        if group is None:
+            raise ProfileFormatError(path, f"quantity {quantity}")
+        columns[column] = _formatted(column, group)
+    return columns
+
+
+def _formatted(column: str, group: h5py.Group) -> list[str]:
+    attributes = group["what"].attrs
+    gain = float(attributes["gain"])
+    offset = float(attributes["offset"])
+    nodata = float(attributes["nodata"])
+    undetect = float(attributes["undetect"])
+    values = [float(raw) for raw in np.asarray(group["data"]).reshape(-1)]
+    return [_cell(column, raw, gain, offset, nodata, undetect) for raw in values]
+
+
+def _cell(
+    column: str, raw: float, gain: float, offset: float, nodata: float, undetect: float
+) -> str:
+    # VPTS CSV: no data is empty, measured but nothing detected is NaN.
+    if raw == nodata or math.isnan(raw):
+        return ""
+    if raw == undetect:
+        return "NaN"
+    value = raw * gain + offset
+    if column == "gap":
+        return "TRUE" if value else "FALSE"
+    if column in _INTEGER_COLUMNS:
+        return str(round(value))
+    return _number(value)
+
+
+def _number(value: float) -> str:
+    # vol2bird computes in single precision; the shortest float32 form drops float64 noise.
+    return str(np.float32(value))
+
+
+def _radar_id(path: Path, source: str) -> str:
+    fields = dict(item.split(":", 1) for item in source.split(",") if ":" in item)
+    for key in ("NOD", "RAD"):
+        if key in fields:
+            return fields[key]
+    raise ProfileFormatError(path, "a NOD or RAD radar identifier in what/source")
+
+
+def _attributes(path: Path, profile: h5py.File, group: str) -> h5py.AttributeManager:
+    if group not in profile:
+        raise ProfileFormatError(path, f"group {group}")
+    return profile[group].attrs
+
+
+def _attribute(path: Path, attributes: Mapping[str, object], name: str) -> float:
+    value = attributes.get(name)
+    if not isinstance(value, int | float | np.number):
+        raise ProfileFormatError(path, f"attribute {name}")
+    return float(value)
+
+
+def _text(path: Path, attributes: Mapping[str, object], name: str) -> str:
+    value = attributes.get(name)
+    if not isinstance(value, bytes | str):
+        raise ProfileFormatError(path, f"attribute {name}")
+    return value.decode() if isinstance(value, bytes) else value

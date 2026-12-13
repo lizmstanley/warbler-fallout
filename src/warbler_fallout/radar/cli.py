@@ -10,7 +10,15 @@ from time import sleep
 from warbler_fallout.radar.archive import DownloadOutcome, ListingError, open_url
 from warbler_fallout.radar.fetch import fetch_nights
 from warbler_fallout.radar.night import Night, nights_between
+from warbler_fallout.radar.profile import (
+    ProfileOutcome,
+    ScanPathNotFoundError,
+    find_scans,
+    profile_scans,
+)
 from warbler_fallout.radar.sites import SITES, RadarSite
+from warbler_fallout.radar.vol2bird import DockerError, ensure_image, run_vol2bird
+from warbler_fallout.radar.vpts import ProfileFormatError, VptsHeaderError
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +46,15 @@ def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> N
         help=f"folder for scans (default: {DEFAULT_DATA_DIR})",
     )
     fetch.set_defaults(handler=_run_fetch)
+    profile = radar_commands.add_parser(
+        "profile",
+        help="run vol2bird in Docker on scans and append vertical profiles to a VPTS CSV file",
+    )
+    profile.add_argument(
+        "scans", nargs="+", type=Path, help="scan files, or folders searched for scans"
+    )
+    profile.add_argument("--out", required=True, type=Path, help="VPTS CSV file to append to")
+    profile.set_defaults(handler=_run_profile)
 
 
 def _run_fetch(args: argparse.Namespace) -> int:
@@ -77,3 +94,42 @@ def _report_night(night: Night, tallies: Counter[tuple[date, DownloadOutcome]]) 
         tallies[(night.local_date, DownloadOutcome.ALREADY_PRESENT)],
         tallies[(night.local_date, DownloadOutcome.FAILED)],
     )
+
+
+def _run_profile(args: argparse.Namespace) -> int:
+    out: Path = args.out
+    try:
+        scans = find_scans(args.scans)
+        tallies, rows = _profile(scans, out)
+    except (ScanPathNotFoundError, VptsHeaderError) as err:
+        logger.error("%s", err)
+        return 2
+    except (DockerError, ProfileFormatError) as err:
+        logger.error("%s; scans profiled before this are kept in %s", err, out)
+        return 1
+    if not scans:
+        logger.error("radar profile: no volume scans found")
+        return 2
+    logger.info(
+        "radar profile: %d scans profiled (%d rows), %d already in %s, %d failed",
+        tallies[ProfileOutcome.PROFILED],
+        rows,
+        tallies[ProfileOutcome.ALREADY_PRESENT],
+        out,
+        tallies[ProfileOutcome.FAILED],
+    )
+    return 1 if tallies[ProfileOutcome.FAILED] else 0
+
+
+def _profile(scans: tuple[Path, ...], out: Path) -> tuple[Counter[ProfileOutcome], int]:
+    tallies: Counter[ProfileOutcome] = Counter()
+    rows = 0
+    if not scans:
+        return tallies, rows
+    ensure_image()
+    for result in profile_scans(scans, out, run_vol2bird):
+        tallies[result.outcome] += 1
+        rows += result.rows
+        if result.outcome is ProfileOutcome.FAILED:
+            logger.error("radar profile: vol2bird made no profile from %s", result.scan)
+    return tallies, rows

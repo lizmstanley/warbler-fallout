@@ -22,7 +22,7 @@ ARCHIVE_URL = "https://unidata-nexrad-level2.s3.amazonaws.com"
 _S3_NAMESPACE = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 # Volume scans only, in every archive era: _V06 and _V08 now, _V03.gz and plain .gz in
 # older years. Drops _MDM metadata files and anything else in the folder.
-_VOLUME_SCAN_NAME = re.compile(
+VOLUME_SCAN_NAME = re.compile(
     r"^(?P<site>[A-Z]{4})(?P<stamp>\d{8}_\d{6})(?:_V\d{2})?(?:\.gz)?$",
 )
 # A site writes about 300 objects a day; S3 returns up to 1000 a page.
@@ -146,7 +146,7 @@ def _volume_scans(page: ElementTree.Element, prefix: str) -> Iterator[VolumeScan
     for entry in page.iterfind("s3:Contents", _S3_NAMESPACE):
         key = _required_text(entry, "Key", prefix)
         name = key.removeprefix(prefix)
-        match = _VOLUME_SCAN_NAME.fullmatch(name)
+        match = VOLUME_SCAN_NAME.fullmatch(name)
         if match is None or not key.startswith(prefix):
             continue
         yield VolumeScan(
