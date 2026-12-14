@@ -1,4 +1,5 @@
 import csv
+import signal
 import threading
 import time
 from collections import Counter
@@ -113,6 +114,7 @@ def _run(
         keep_scans=keep_scans,
         workers=workers,
         on_result=results.append,
+        stop=threading.Event(),
     )
     return results
 
@@ -168,7 +170,13 @@ def test_an_unexpected_error_cancels_nights_not_yet_started(tmp_path: Path) -> N
     steps = NightSteps(failing_fetch, stub.profile, stub.summarize)
     with pytest.raises(OSError, match="disk full"):
         backfill_nights(
-            nights, steps, _paths(tmp_path), keep_scans=False, workers=1, on_result=print
+            nights,
+            steps,
+            _paths(tmp_path),
+            keep_scans=False,
+            workers=1,
+            on_result=print,
+            stop=threading.Event(),
         )
 
     assert sum(stub.fetched.values()) < 20
@@ -191,12 +199,84 @@ def test_a_night_still_running_when_another_raises_is_passed_on(tmp_path: Path) 
     steps = NightSteps(fetch, stub.profile, stub.summarize)
     results: list[NightResult] = []
     with pytest.raises(OSError, match="disk full"):
-        backfill_nights(nights, steps, paths, keep_scans=False, workers=2, on_result=results.append)
+        backfill_nights(
+            nights,
+            steps,
+            paths,
+            keep_scans=False,
+            workers=2,
+            on_result=results.append,
+            stop=threading.Event(),
+        )
 
     assert [(r.night.local_date, r.status) for r in results] == [
         (date(2024, 5, 15), NightStatus.DONE)
     ]
     assert list(stub.fetched) == [("KMPX", date(2024, 5, 15))]
+
+
+def test_a_stop_lets_nights_in_progress_finish_and_starts_no_more(tmp_path: Path) -> None:
+    stub = StubSteps()
+    paths = _paths(tmp_path)
+    stop = threading.Event()
+    both_started = threading.Barrier(2, timeout=5)
+
+    def fetch(night: Night, data_dir: Path) -> tuple[Path, ...]:
+        both_started.wait()
+        if night.local_date == date(2024, 5, 1):
+            stop.set()
+        return stub.fetch(night, data_dir)
+
+    steps = NightSteps(fetch, stub.profile, stub.summarize)
+    results: list[NightResult] = []
+    backfill_nights(
+        _nights(1, 2, 3, 4, 5, 6),
+        steps,
+        paths,
+        keep_scans=False,
+        workers=2,
+        on_result=results.append,
+        stop=stop,
+    )
+
+    assert sorted((r.night.local_date, r.status) for r in results) == [
+        (date(2024, 5, 1), NightStatus.DONE),
+        (date(2024, 5, 2), NightStatus.DONE),
+    ]
+    assert sorted(stub.fetched) == [("KMPX", date(2024, 5, 1)), ("KMPX", date(2024, 5, 2))]
+    assert sorted(m.name for m in (paths.out / "KMPX" / "done").iterdir()) == [
+        "2024-05-01.csv",
+        "2024-05-02.csv",
+    ]
+
+
+def test_a_keyboard_interrupt_leaves_nights_in_progress_unwaited(tmp_path: Path) -> None:
+    stub = StubSteps()
+    release = threading.Event()
+
+    def fetch(night: Night, data_dir: Path) -> tuple[Path, ...]:
+        if night.local_date == date(2024, 5, 2):
+            release.wait(timeout=5)
+        return stub.fetch(night, data_dir)
+
+    def interrupt(result: NightResult) -> None:
+        raise KeyboardInterrupt
+
+    steps = NightSteps(fetch, stub.profile, stub.summarize)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            backfill_nights(
+                _nights(1, 2, 3),
+                steps,
+                _paths(tmp_path),
+                keep_scans=False,
+                workers=2,
+                on_result=interrupt,
+                stop=threading.Event(),
+            )
+        assert sorted(stub.fetched) == [("KMPX", date(2024, 5, 1))]
+    finally:
+        release.set()
 
 
 def test_ended_nights_keeps_a_night_once_it_ended_a_day_ago() -> None:
@@ -457,6 +537,107 @@ def test_backfill_command_writes_run_log_when_an_unexpected_error_stops_it(
         "KMPX 2024-04-16 failed: radar backfill: 3 scans of KMPX night of 2024-04-16 failed "
         "to download",
     ]
+
+
+def _backfill_args(tmp_path: Path, workers: int) -> list[str]:
+    return [
+        "radar",
+        "backfill",
+        "--sites",
+        "KMPX",
+        "--years",
+        "2024",
+        "--season",
+        "spring",
+        "--workers",
+        str(workers),
+        "--data-dir",
+        str(tmp_path / "scans"),
+        "--out-dir",
+        str(tmp_path / "out"),
+    ]
+
+
+def test_first_stop_signal_finishes_nights_in_progress_and_a_rerun_runs_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = StubSteps()
+    monkeypatch.setattr("warbler_fallout.radar.cli.NIGHT_STEPS", stub.steps())
+    monkeypatch.setattr("warbler_fallout.radar.cli.ensure_image", lambda: None)
+    reported: list[NightResult] = []
+
+    def report_then_stop(result: NightResult, position: int, total: int) -> None:
+        reported.append(result)
+        if position == 1:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr("warbler_fallout.radar.cli._report_result", report_then_stop)
+    args = _backfill_args(tmp_path, workers=2)
+
+    assert main(args) == 128 + signal.SIGINT
+
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    assert [result.status for result in reported] == [NightStatus.DONE, NightStatus.DONE]
+    table = (tmp_path / "out" / "KMPX" / "nights.csv").read_text().splitlines()
+    assert len(table) == 3
+    (log,) = (tmp_path / "out").glob("backfill-*.log")
+    assert log.read_text().splitlines()[1:] == [
+        "2 done (0 flagged), 0 already done, 0 failed",
+        "stopped early: 55 nights not run",
+    ]
+
+    monkeypatch.setattr("warbler_fallout.radar.cli._report_result", lambda *_: None)
+    assert main(args) == 0
+    assert sorted(stub.fetched.values()) == [1] * 57
+
+
+class _ExitedError(Exception):
+    pass
+
+
+def test_second_stop_signal_removes_containers_and_exits_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = StubSteps()
+    release = threading.Event()
+
+    def fetch(night: Night, data_dir: Path) -> tuple[Path, ...]:
+        if night.local_date == date(2024, 4, 16):
+            release.wait(timeout=5)
+        return stub.fetch(night, data_dir)
+
+    def report_then_stop_twice(result: NightResult, position: int, total: int) -> None:
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGTERM)
+
+    def exit_now(status: int) -> None:
+        raise _ExitedError(status)
+
+    stops: list[str] = []
+    steps = NightSteps(fetch, stub.profile, stub.summarize)
+    monkeypatch.setattr("warbler_fallout.radar.cli.NIGHT_STEPS", steps)
+    monkeypatch.setattr("warbler_fallout.radar.cli.ensure_image", lambda: None)
+    monkeypatch.setattr("warbler_fallout.radar.cli.stop_containers", lambda: stops.append("stop"))
+    monkeypatch.setattr("warbler_fallout.radar.cli._report_result", report_then_stop_twice)
+    monkeypatch.setattr("warbler_fallout.radar.cli._exit_now", exit_now)
+    out = tmp_path / "out"
+    try:
+        with pytest.raises(_ExitedError) as exited:
+            main(_backfill_args(tmp_path, workers=2))
+
+        assert exited.value.args == (128 + signal.SIGTERM,)
+        assert stops == ["stop"]
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        assert not (out / "KMPX" / "done" / "2024-04-16.csv").exists()
+        assert not (out / "KMPX" / "nights.csv").exists()
+        (log,) = out.glob("backfill-*.log")
+        assert log.read_text().splitlines()[1:] == [
+            "1 done (0 flagged), 0 already done, 0 failed",
+            "stopped early: 56 nights not run",
+        ]
+    finally:
+        release.set()
 
 
 def test_backfill_command_rejects_zero_workers(tmp_path: Path) -> None:

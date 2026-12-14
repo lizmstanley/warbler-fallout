@@ -128,14 +128,13 @@ def append_profile(out: Path, profile: Path, source_file: str) -> int:
     """
     rows = list(_profile_rows(profile, source_file))
     buffer = io.StringIO()
+    if not _has_header(out):
+        buffer.write(",".join(VPTS_COLUMNS) + "\n")
     csv.DictWriter(buffer, fieldnames=VPTS_COLUMNS, lineterminator="\n").writerows(rows)
-    needs_header = not _has_header(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("a", newline="") as handle:
-        if needs_header:
-            handle.write(",".join(VPTS_COLUMNS) + "\n")
-        # One write per scan, so an interrupted run leaves whole scans.
-        handle.write(buffer.getvalue())
+    # One unbuffered write per scan, so a process that exits at once leaves whole scans.
+    with out.open("ab", buffering=0) as handle:
+        handle.write(buffer.getvalue().encode())
     return len(rows)
 
 

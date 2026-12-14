@@ -1,17 +1,27 @@
 import os
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from warbler_fallout.radar import vol2bird
 from warbler_fallout.radar.vol2bird import (
     ContainerRunError,
+    ContainersStoppedError,
     DockerMissingError,
     ImagePullError,
     MountPathError,
     ensure_image,
     run_vol2bird,
+    stop_containers,
 )
+
+
+@pytest.fixture(autouse=True)
+def fresh_containers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(vol2bird, "_CONTAINERS", vol2bird._Containers())
 
 
 def _fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
@@ -67,17 +77,46 @@ def test_run_vol2bird_raises_when_docker_cannot_start_the_container(
         run_vol2bird(tmp_path, ["KMPX20240516_040448_V06"], tmp_path)
 
 
+def test_run_vol2bird_raises_when_docker_cannot_start_a_created_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_docker(
+        tmp_path,
+        monkeypatch,
+        '[ "$1" = start ] && echo "Error response from daemon: no space left" >&2 && exit 1; '
+        "exit 0",
+    )
+
+    with pytest.raises(ContainerRunError, match=r"exit 1\): Error response from daemon"):
+        run_vol2bird(tmp_path, ["scan"], tmp_path)
+
+
+def test_run_vol2bird_runs_docker_in_a_session_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = tmp_path / "sessions"
+    _fake_docker(tmp_path, monkeypatch, f"ps -o sid= -p $$ >> {sessions}")
+
+    run_vol2bird(tmp_path, ["scan"], tmp_path)
+
+    create_session, start_session = (int(line) for line in sessions.read_text().split())
+    assert os.getsid(0) not in {create_session, start_session}
+
+
 def test_run_vol2bird_returns_only_the_profiles_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     profile_dir = tmp_path / "profiles"
     profile_dir.mkdir()
-    # Stands in for the container: profiles the first scan named after the "sh" argument.
+    created = tmp_path / "created"
+    # Stands in for the container: on start, profiles the first scan named after the "sh"
+    # argument that create was given.
     _fake_docker(
         tmp_path,
         monkeypatch,
-        'while [ "$1" != "-c" ]; do shift; done; shift 3; '
-        f'touch "{profile_dir}/$1.h5"; echo "vol2bird failed on $2" >&2',
+        f'case "$1" in create) shift; printf "%s\\n" "$@" > {created};; '
+        f"start) set -- $(sed -n '/^-c$/,$p' {created} | tail -n +4); "
+        f'touch "{profile_dir}/$1.h5"; echo "vol2bird failed on $2" >&2;; esac',
     )
 
     profiles = run_vol2bird(tmp_path, ["first", "second"], profile_dir)
@@ -85,24 +124,84 @@ def test_run_vol2bird_returns_only_the_profiles_written(
     assert profiles == {"first": profile_dir / "first.h5"}
 
 
-def test_run_vol2bird_kills_the_container_when_the_run_times_out(
+def test_run_vol2bird_removes_the_container_when_the_run_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     log = tmp_path / "calls"
     _fake_docker(
         tmp_path,
         monkeypatch,
-        f'echo "$1 $2 $3" >> {log}; [ "$1" = run ] && exec sleep 5; exit 0',
+        f'echo "$1 $2 $3" >> {log}; [ "$1" = start ] && exec sleep 5; exit 0',
     )
     monkeypatch.setattr("warbler_fallout.radar.vol2bird._SECONDS_PER_SCAN", 0.2)
 
     with pytest.raises(ContainerRunError, match="timed out"):
         run_vol2bird(tmp_path, ["scan"], tmp_path)
 
-    run_line, kill_line = log.read_text().splitlines()
-    container = run_line.split()[2].removeprefix("--name=")
+    create_line, start_line, remove_line = log.read_text().splitlines()
+    container = create_line.split()[2].removeprefix("--name=")
     assert container.startswith("warbler-fallout-vol2bird-")
-    assert kill_line.split() == ["kill", container]
+    assert start_line.split() == ["start", "--attach", container]
+    assert remove_line.split() == ["rm", "--force", container]
+
+
+def test_stop_containers_removes_a_running_container_and_refuses_new_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "calls"
+    removed = tmp_path / "removed"
+    _fake_docker(
+        tmp_path,
+        monkeypatch,
+        f'echo "$1 $2 $3" >> {log}; '
+        f'case "$1" in start) while [ ! -f {removed} ]; do sleep 0.05; done;; '
+        f"rm) touch {removed};; esac",
+    )
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            run_vol2bird(tmp_path, ["scan"], tmp_path)
+        except ContainersStoppedError as err:
+            raised.append(err)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    for _ in range(100):
+        if log.exists() and "start" in log.read_text():
+            break
+        time.sleep(0.05)
+
+    stop_containers()
+    worker.join(timeout=5)
+
+    assert [type(err) for err in raised] == [ContainersStoppedError]
+    with pytest.raises(ContainersStoppedError):
+        run_vol2bird(tmp_path, ["scan"], tmp_path)
+    create_line, start_line, remove_line = log.read_text().splitlines()
+    container = create_line.split()[2].removeprefix("--name=")
+    assert start_line.split() == ["start", "--attach", container]
+    assert remove_line.split() == ["rm", "--force", container]
+
+
+@pytest.mark.parametrize("step", ["create", "start"])
+def test_run_vol2bird_removes_the_container_when_interrupted(
+    step: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "calls"
+    _fake_docker(
+        tmp_path,
+        monkeypatch,
+        f'echo "$1 $2 $3" >> {log}; '
+        f'[ "$1" = {step} ] && kill -INT {os.getpid()} && exec sleep 5; exit 0',
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        run_vol2bird(tmp_path, ["scan"], tmp_path)
+
+    lines = log.read_text().splitlines()
+    container = lines[0].split()[2].removeprefix("--name=")
+    assert lines[-1].split() == ["rm", "--force", container]
 
 
 def test_run_vol2bird_refuses_a_folder_with_a_comma(

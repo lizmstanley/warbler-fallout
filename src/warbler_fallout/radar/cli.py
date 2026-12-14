@@ -3,10 +3,17 @@
 import argparse
 import csv
 import logging
+import os
+import signal
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
+from threading import Event
 from time import sleep
+from types import FrameType
+from typing import NoReturn
 
 from warbler_fallout.radar.archive import DownloadOutcome, ListingError, open_url
 from warbler_fallout.radar.backfill import (
@@ -41,7 +48,12 @@ from warbler_fallout.radar.summary import (
     night_row,
     summarize_nights,
 )
-from warbler_fallout.radar.vol2bird import DockerError, ensure_image, run_vol2bird
+from warbler_fallout.radar.vol2bird import (
+    DockerError,
+    ensure_image,
+    run_vol2bird,
+    stop_containers,
+)
 from warbler_fallout.radar.vpts import VptsHeaderError, VptsRowError
 
 logger = logging.getLogger(__name__)
@@ -49,6 +61,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_DATA_DIR = Path("data/nexrad")
 DEFAULT_BACKFILL_DIR = Path("output/radar")
 DEFAULT_WORKERS = 2
+_STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
 def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -310,17 +323,66 @@ def _backfill(
         results.append(result)
         _report_result(result, len(results), len(pending))
 
+    stop = Event()
     try:
-        backfill_nights(
-            pending, NIGHT_STEPS, paths, keep_scans=keep_scans, workers=workers, on_result=record
-        )
-        write_tables(paths, sorted({night.site.id for night in nights}))
-    finally:
-        run_log = write_run_log(
-            paths.out, started, len(nights) - len(pending), len(pending), results
-        )
-        logger.info("radar backfill: run log in %s", run_log)
+        with _stop_on_signals(stop) as signals:
+            try:
+                backfill_nights(
+                    pending,
+                    NIGHT_STEPS,
+                    paths,
+                    keep_scans=keep_scans,
+                    workers=workers,
+                    on_result=record,
+                    stop=stop,
+                )
+                write_tables(paths, sorted({night.site.id for night in nights}))
+            finally:
+                run_log = write_run_log(
+                    paths.out, started, len(nights) - len(pending), len(pending), results
+                )
+                logger.info("radar backfill: run log in %s", run_log)
+    except KeyboardInterrupt:
+        _exit_now(128 + signals[-1])
+    if signals:
+        return 128 + signals[0]
     return 1 if any(result.status is NightStatus.FAILED for result in results) else 0
+
+
+@contextmanager
+def _stop_on_signals(stop: Event) -> Iterator[list[int]]:
+    """While open, a first SIGINT or SIGTERM sets ``stop``; a second removes the vol2bird
+    containers and raises KeyboardInterrupt.
+
+    @returns: the signals received, in order.
+    """
+    signals: list[int] = []
+
+    def on_signal(signum: int, _frame: FrameType | None) -> None:
+        signals.append(signum)
+        if len(signals) == 1:
+            stop.set()
+            logger.warning(
+                "radar backfill: stopping after the nights in progress; stop again to stop now"
+            )
+            return
+        for each in _STOP_SIGNALS:
+            signal.signal(each, signal.SIG_IGN)
+        logger.warning("radar backfill: stopping now")
+        stop_containers()
+        raise KeyboardInterrupt
+
+    previous = {each: signal.signal(each, on_signal) for each in _STOP_SIGNALS}
+    try:
+        yield signals
+    finally:
+        for each, handler in previous.items():
+            signal.signal(each, handler)
+
+
+def _exit_now(status: int) -> NoReturn:
+    """End the process without joining the worker threads, which may be mid-download."""
+    os._exit(status)
 
 
 def _report_result(result: NightResult, position: int, total: int) -> None:
