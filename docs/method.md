@@ -90,7 +90,7 @@ uv run warbler-fallout radar nights --profiles output/profiles.csv --site KMPX \
   --start 2024-05-10 --end 2024-05-20 --out output/nights.csv
 ```
 
-A night runs from local sunset to the next local sunrise at the radar, the same window `radar fetch` downloads, and is named by the date of the sunset. Profiles from other radars, and profiles taken in daylight, are ignored. A profile that repeats an altitude bin, as when two profile files are joined, stops the command. Every night in the range gets a row, even one with no profiles.
+A night runs from local sunset to the next local sunrise at the radar, the same window `radar fetch` downloads, and is named by the date of the sunset. Profiles from other radars, and profiles taken in daylight, are ignored. Where two scan files give a profile at one time, as when the archive held a scan as both `_V06` and `_V06.gz`, only the profile from the first file by name counts. A profile that repeats an altitude bin, as when two profile files are joined, stops the command. Every night in the range gets a row, even one with no profiles.
 
 ### Integration
 
