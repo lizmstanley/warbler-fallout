@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -14,10 +15,11 @@ logger = logging.getLogger(__name__)
 IMAGE = "adokter/vol2bird@sha256:fdead127f0271358c18ca73d99a41faa5d61ae6dfe988629831b705f49e47e95"
 _PULL_TIMEOUT_SECONDS = 1800
 _SECONDS_PER_SCAN = 120
-# Exit codes from docker itself, not from the command run in the container.
-_DOCKER_FAILURE_CODES = frozenset({125, 126, 127})
+# Bounds a docker command that only talks to the daemon, so a hung daemon cannot hang a stop.
+_DAEMON_TIMEOUT_SECONDS = 60
 # Scan names arrive as arguments, never as shell text. A scan vol2bird fails on leaves no
-# profile; only its stderr is passed on, as the reason.
+# profile; only its stderr is passed on, as the reason. The script exits 0, so any other
+# exit status comes from docker.
 _BATCH_SCRIPT = (
     'for scan do errors=$(vol2bird "/scans/$scan" "/profiles/$scan.h5" 2>&1 >/dev/null)'
     ' || echo "failed on $scan: $errors" >&2; done'
@@ -50,6 +52,12 @@ class ContainerRunError(DockerError):
         self.scan_dir = scan_dir
         self.returncode = returncode
         self.detail = detail
+
+
+class ContainersStoppedError(DockerError):
+    def __init__(self, scan_dir: Path) -> None:
+        super().__init__(f"vol2bird: stopped before {scan_dir} was profiled")
+        self.scan_dir = scan_dir
 
 
 class MountPathError(DockerError):
@@ -92,12 +100,13 @@ def run_vol2bird(
 
     @returns: scan name -> its ODIM HDF5 profile in ``profile_dir``, for scans vol2bird profiled.
     @throws DockerError: docker could not start the container.
+    @throws ContainersStoppedError: ``stop_containers`` ran before the container finished.
     """
     docker = _docker()
     container = f"warbler-fallout-vol2bird-{uuid.uuid4().hex}"
     command = [
         docker,
-        "run",
+        "create",
         "--rm",
         f"--name={container}",
         "--network=none",
@@ -112,23 +121,101 @@ def run_vol2bird(
         *scan_names,
     ]
     try:
-        result = subprocess.run(  # noqa: S603
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
+        _CONTAINERS.create(command, container, scan_dir)
+        result = _run_docker(
+            [docker, "start", "--attach", container],
             timeout=_SECONDS_PER_SCAN * len(scan_names),
         )
     except subprocess.TimeoutExpired as err:
-        # The timeout stops only the docker client; the container runs on until killed.
-        subprocess.run([docker, "kill", container], capture_output=True, check=False)  # noqa: S603
+        # The timeout stops only the docker client; the container lives on until removed.
+        _remove(docker, container)
         raise ContainerRunError(scan_dir, -1, "timed out") from err
-    if result.returncode in _DOCKER_FAILURE_CODES:
+    except ContainersStoppedError:
+        raise
+    except BaseException:
+        _remove(docker, container)
+        raise
+    finally:
+        _CONTAINERS.release(container)
+    if _CONTAINERS.is_stopped:
+        raise ContainersStoppedError(scan_dir)
+    if result.returncode != 0:
         raise ContainerRunError(scan_dir, result.returncode, _last_line(result.stderr))
     for line in result.stderr.splitlines():
         logger.warning("vol2bird: %s", line)
     profiles = {name: profile_dir / f"{name}.h5" for name in scan_names}
     return {name: path for name, path in profiles.items() if path.is_file()}
+
+
+def stop_containers() -> None:
+    """Remove every vol2bird container this process runs, and refuse to create more."""
+    for container in _CONTAINERS.stop():
+        _remove(_docker(), container)
+
+
+class _Containers:
+    """The containers this process runs.
+
+    A container is created under the lock and only then started, so ``stop`` sees every
+    container that can ever run, and none is created after it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._names: set[str] = set()
+        self._is_stopped = False
+
+    @property
+    def is_stopped(self) -> bool:
+        return self._is_stopped
+
+    def create(self, command: Sequence[str], name: str, scan_dir: Path) -> None:
+        """@throws ContainersStoppedError: ``stop`` already ran.
+        @throws ContainerRunError: docker could not create the container.
+        """
+        with self._lock:
+            if self._is_stopped:
+                raise ContainersStoppedError(scan_dir)
+            created = _run_docker(command, timeout=_DAEMON_TIMEOUT_SECONDS)
+            if created.returncode != 0:
+                raise ContainerRunError(scan_dir, created.returncode, _last_line(created.stderr))
+            self._names.add(name)
+
+    def release(self, name: str) -> None:
+        with self._lock:
+            self._names.discard(name)
+
+    def stop(self) -> tuple[str, ...]:
+        """Refuse new containers and return the names of those created so far."""
+        with self._lock:
+            self._is_stopped = True
+            return tuple(sorted(self._names))
+
+
+_CONTAINERS = _Containers()
+
+
+def _run_docker(
+    command: Sequence[str], timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
+    # A session of its own keeps a terminal Ctrl-C from reaching docker; the backfill decides
+    # what a stop means.
+    return subprocess.run(  # noqa: S603
+        command,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+        start_new_session=True,
+    )
+
+
+def _remove(docker: str, container: str) -> None:
+    # A container already gone fails the command, which is the goal.
+    try:
+        _run_docker([docker, "rm", "--force", container], timeout=_DAEMON_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        logger.error("vol2bird: docker did not remove container %s; remove it by hand", container)
 
 
 def _docker() -> str:

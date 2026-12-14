@@ -7,7 +7,9 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from enum import StrEnum
+from itertools import islice
 from pathlib import Path
+from threading import Event
 from time import sleep
 
 from warbler_fallout.radar.archive import DownloadOutcome, ListingError, open_url
@@ -156,27 +158,39 @@ def backfill_nights(
     keep_scans: bool,
     workers: int,
     on_result: Callable[[NightResult], None],
+    stop: Event,
 ) -> None:
     """Run each night on one of ``workers`` threads, passing each result to ``on_result``.
 
-    An error or interrupt cancels the nights not yet started; nights in progress finish and
-    their results are passed on before the error propagates.
+    Once ``stop`` is set, no new night starts and the nights in progress finish. An error
+    does the same before it propagates. A KeyboardInterrupt propagates at once, leaving the
+    nights in progress to run on unwaited.
     """
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
+    queue = iter(nights)
+    pool = ThreadPoolExecutor(max_workers=workers)
+
+    def start(count: int) -> set[Future[NightResult]]:
+        return {
             pool.submit(backfill_night, night, steps, paths, keep_scans=keep_scans)
-            for night in nights
-        ]
-        passed_on: set[Future[NightResult]] = set()
-        try:
-            for future in as_completed(futures):
-                passed_on.add(future)
+            for night in islice(queue, count)
+        }
+
+    running = start(workers)
+    try:
+        while running:
+            finished = next(as_completed(running))
+            running.remove(finished)
+            on_result(finished.result())
+            if not stop.is_set():
+                running |= start(1)
+    except Exception:
+        for future in as_completed(running):
+            if _finished_cleanly(future):
                 on_result(future.result())
-        finally:
-            pool.shutdown(cancel_futures=True)
-            for future in futures:
-                if future not in passed_on and _finished_cleanly(future):
-                    on_result(future.result())
+        raise
+    finally:
+        # Never joins: after a KeyboardInterrupt the nights in progress are abandoned.
+        pool.shutdown(wait=False)
 
 
 def _finished_cleanly(future: Future[NightResult]) -> bool:
