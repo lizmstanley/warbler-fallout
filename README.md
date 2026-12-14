@@ -133,7 +133,7 @@ uv run pytest
 
 ## Method
 
-See [docs/method.md](docs/method.md).
+See [docs/design.md](docs/design.md) for the design and [docs/method.md](docs/method.md) for the formulas.
 
 ## License
 
