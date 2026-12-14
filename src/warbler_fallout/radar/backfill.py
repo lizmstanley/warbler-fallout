@@ -49,6 +49,9 @@ SEASONS = (Season("spring", 4, 15, 6, 10), Season("fall", 8, 10, 10, 15))
 # A night is run only this long after it ends, so the archive holds all its scans. A night
 # run early would be marked done with its late scans missing, and never run again.
 ARCHIVE_LAG = timedelta(days=1)
+# A few scans per night are truncated archive files vol2bird cannot read; only a larger share
+# is worth a second look.
+UNPROFILED_FLAG_PERCENT = 10
 
 
 class ScanDownloadError(Exception):
@@ -108,9 +111,14 @@ class NightStatus(StrEnum):
 
 @dataclass(frozen=True)
 class NightResult:
+    """@param notes: reasons the night failed or is flagged.
+    @param remarks: what the run log reports about a night without flagging it.
+    """
+
     night: Night
     status: NightStatus
     notes: tuple[str, ...] = ()
+    remarks: tuple[str, ...] = ()
 
     @property
     def is_flagged(self) -> bool:
@@ -194,7 +202,7 @@ def backfill_night(
     if not keep_scans:
         for scan in scans:
             scan.unlink(missing_ok=True)
-    return NightResult(night, NightStatus.DONE, _notes(summary, unprofiled))
+    return _done_result(night, summary, unprofiled, len(scans))
 
 
 def write_tables(paths: BackfillPaths, site_ids: Iterable[str]) -> None:
@@ -208,11 +216,13 @@ def write_tables(paths: BackfillPaths, site_ids: Iterable[str]) -> None:
 def write_run_log(
     out: Path, started: datetime, already_done: int, to_run: int, results: Sequence[NightResult]
 ) -> Path:
-    """A short log of the run: counts, then each flagged or failed night with its reasons.
+    """A short log of the run: counts, then each flagged or failed night with its reasons,
+    then each night's remarks.
 
     @param to_run: how many nights the run set out to run; fewer results mean it stopped early.
     """
     done = [result for result in results if result.status is NightStatus.DONE]
+    ordered = sorted(results, key=lambda r: (r.night.site.id, r.night.local_date))
     not_run = to_run - len(results)
     lines = [
         f"radar backfill started {started:%Y-%m-%dT%H:%M:%SZ}",
@@ -223,8 +233,13 @@ def write_run_log(
         *(
             f"{r.night.site.id} {r.night.local_date} "
             f"{'flagged' if r.status is NightStatus.DONE else r.status}: {'; '.join(r.notes)}"
-            for r in sorted(results, key=lambda r: (r.night.site.id, r.night.local_date))
+            for r in ordered
             if r.notes
+        ),
+        *(
+            f"{r.night.site.id} {r.night.local_date} note: {'; '.join(r.remarks)}"
+            for r in ordered
+            if r.remarks
         ),
     ]
     log = out / f"backfill-{started:%Y%m%dT%H%M%SZ}.log"
@@ -263,15 +278,22 @@ def summarize_night_profiles(night: Night, profiles: Path) -> NightSummary:
 NIGHT_STEPS = NightSteps(fetch_night, profile_night, summarize_night_profiles)
 
 
-def _notes(summary: NightSummary, unprofiled: int) -> tuple[str, ...]:
+def _done_result(night: Night, summary: NightSummary, unprofiled: int, scans: int) -> NightResult:
+    """Flag the night for scans with no profile only above ``UNPROFILED_FLAG_PERCENT`` of its
+    scans; fewer become a remark."""
+    note = f"no profile from {unprofiled} of {scans} scans"
+    if 100 * unprofiled > UNPROFILED_FLAG_PERCENT * scans:
+        return NightResult(night, NightStatus.DONE, (*_notes(summary), note))
+    return NightResult(night, NightStatus.DONE, _notes(summary), (note,) if unprofiled else ())
+
+
+def _notes(summary: NightSummary) -> tuple[str, ...]:
     notes = []
     if summary.is_gappy:
         expected = _count(summary.expected_scans)
         notes.append(f"gap: {summary.scans} of about {expected} expected scans")
     if summary.is_rainy:
         notes.append(f"rain: {summary.rain_scans} of {summary.scans} scans rain-dominated")
-    if unprofiled:
-        notes.append(f"no profile from {unprofiled} scans")
     return tuple(notes)
 
 
