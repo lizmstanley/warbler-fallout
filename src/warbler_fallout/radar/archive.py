@@ -102,15 +102,23 @@ def open_url(url: str) -> BinaryIO:
 def list_volume_scans(
     site_id: str, day: date, opener: Opener, sleep: Sleep
 ) -> Iterator[VolumeScan]:
-    """Volume scans in the archive's ``day`` folder for ``site_id``, in key order."""
+    """Volume scans in the archive's ``day`` folder for ``site_id``, in key order.
+
+    A folder can hold one scan twice, as ``_V06`` and ``_V06.gz``; only the first in key
+    order is yielded for each site and scan time.
+    """
     prefix = f"{day:%Y/%m/%d}/{site_id}/"
     token: str | None = None
+    seen: set[tuple[str, datetime]] = set()
     for _ in range(_MAX_LISTING_PAGES):
         try:
             page = _with_retries(partial(_read_listing_page, prefix, token, opener), sleep)
         except (*_TRANSIENT_ERRORS, ElementTree.ParseError) as err:
             raise ListingUnavailableError(prefix, err) from err
-        yield from _volume_scans(page, prefix)
+        for scan in _volume_scans(page, prefix):
+            if (scan.site_id, scan.scan_time) not in seen:
+                seen.add((scan.site_id, scan.scan_time))
+                yield scan
         token = page.findtext("s3:NextContinuationToken", namespaces=_S3_NAMESPACE)
         if token is None:
             return

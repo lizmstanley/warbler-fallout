@@ -81,6 +81,24 @@ def test_listing_follows_continuation_tokens() -> None:
     ]
 
 
+def test_listing_yields_one_scan_per_scan_time_when_the_folder_holds_it_twice() -> None:
+    archive = FakeArchive()
+    archive.bodies[listing_url(PREFIX)] = _page(
+        [f"{PREFIX}KMPX20241222_000100_V06", f"{PREFIX}KMPX20241222_000100_V06.gz"],
+        next_page="page/2",
+    )
+    archive.bodies[listing_url(PREFIX, "page/2")] = _page(
+        [f"{PREFIX}KMPX20241222_000100_V08", f"{PREFIX}KMPX20241222_000900_V06.gz"]
+    )
+
+    scans = list(list_volume_scans("KMPX", DAY, archive.open, RecordingSleep()))
+
+    assert [scan.name for scan in scans] == [
+        "KMPX20241222_000100_V06",
+        "KMPX20241222_000900_V06.gz",
+    ]
+
+
 def test_listing_entry_without_size_is_a_format_error() -> None:
     archive = FakeArchive()
     archive.bodies[listing_url(PREFIX)] = _page([f"{PREFIX}KMPX20241222_000100_V06"]).replace(

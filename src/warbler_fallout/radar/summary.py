@@ -221,16 +221,26 @@ def night_row(summary: NightSummary) -> dict[str, str]:
 def _bins_by_night(
     profiles: Path, site: RadarSite, nights: Sequence[Night]
 ) -> dict[date, dict[datetime, list[Bin]]]:
+    """Each night's bins by scan time.
+
+    Profiles can hold two source files at one scan time, as when an archive folder held the
+    scan as both ``_V06`` and ``_V06.gz``; only the first source file by name is kept.
+    """
     by_date = {night.local_date: night for night in nights}
-    found: dict[date, dict[datetime, list[Bin]]] = defaultdict(lambda: defaultdict(list))
+    found: dict[date, dict[datetime, dict[str, list[Bin]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
     for row in read_rows(profiles):
         if row["radar"].upper() != site.id:
             continue
         time = _scan_time(profiles, row["datetime"])
         night = _night_holding(by_date, site.zone, time)
         if night is not None:
-            found[night.local_date][time].append(_bin(profiles, row))
-    return found
+            found[night.local_date][time][row["source_file"]].append(_bin(profiles, row))
+    return {
+        night_date: {time: sources[min(sources)] for time, sources in by_time.items()}
+        for night_date, by_time in found.items()
+    }
 
 
 def _scan_time(path: Path, text: str) -> datetime:

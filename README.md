@@ -35,7 +35,7 @@ uv run warbler-fallout radar fetch --site KMPX --start 2024-05-10 --end 2024-05-
 - `--start`, `--end`: the first and last night, by the local date of the sunset.
 - `--data-dir`: where to save scans. Default `data/nexrad`. Files land in `<SITE>/<YYYY>/<MM>/<DD>/` by the scan's UTC date, as in the archive.
 
-Scans come from the public `unidata-nexrad-level2` bucket on AWS over HTTPS; no AWS account is needed. A night holds about 70 to 120 scans of 2 to 8 MB each. Running the command again skips scans already saved. A scan that fails three times is reported, the rest of the night continues, and the command exits with status 1. If a day's file listing still fails after three tries, the command stops, reports the nights so far, and exits with status 1.
+Scans come from the public `unidata-nexrad-level2` bucket on AWS over HTTPS; no AWS account is needed. A night holds about 70 to 120 scans of 2 to 8 MB each. Where the archive holds one scan twice, as `_V06` and `_V06.gz`, only the first by name is saved. Running the command again skips scans already saved. A scan that fails three times is reported, the rest of the night continues, and the command exits with status 1. If a day's file listing still fails after three tries, the command stops, reports the nights so far, and exits with status 1.
 
 ## Birds aloft
 

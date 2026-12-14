@@ -33,11 +33,12 @@ def _scan_times(first: datetime, count: int) -> list[datetime]:
 
 
 def _profile_rows(
-    time: datetime, values: Mapping[str, str] = BIRDS, radar: str = "KMPX"
+    time: datetime, values: Mapping[str, str] = BIRDS, radar: str = "KMPX", source_file: str = ""
 ) -> list[dict[str, str]]:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ")
     return [
-        {"radar": radar, "datetime": stamp, "height": height} | dict(values)
+        {"radar": radar, "datetime": stamp, "height": height, "source_file": source_file}
+        | dict(values)
         for height in ("400.0", "600.0")
     ]
 
@@ -254,3 +255,17 @@ def test_repeated_altitude_bin_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(DuplicateBinError):
         _nights(_write(tmp_path / "profiles.csv", rows), MAY_NIGHT)
+
+
+def test_scan_profiled_from_two_copies_counts_once_from_the_first_by_name(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        *_profile_rows(MAY_FIRST_SCAN, BIRDS | {"dens": "50"}, source_file="KMPX_V06.gz"),
+        *_profile_rows(MAY_FIRST_SCAN, source_file="KMPX_V06"),
+    ]
+
+    (night,) = _nights(_write(tmp_path / "profiles.csv", rows), MAY_NIGHT)
+
+    assert night["scans"] == "1"
+    assert night["peak_density"] == f"{VID:.2f}"
