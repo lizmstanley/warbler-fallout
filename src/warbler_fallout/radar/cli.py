@@ -332,5 +332,6 @@ def _report_result(result: NightResult, position: int, total: int) -> None:
         result.night.site.id,
         result.night.local_date,
         "flagged" if result.is_flagged else result.status,
-        "".join(f"; {note}" for note in result.notes),
+        "".join(f"; {note}" for note in result.notes)
+        + "".join(f"; note: {remark}" for remark in result.remarks),
     )

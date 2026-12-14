@@ -34,17 +34,22 @@ KARX = SITES["KARX"]
 
 
 class StubSteps:
-    """Fetch writes two scan files per night; nights in ``fail_fetch`` fail once each."""
+    """Fetch writes ``scans`` scan files per night, ``unprofiled`` of which get no profile;
+    nights in ``fail_fetch`` fail once each."""
 
     def __init__(
         self,
         fail_fetch: Sequence[date] = (),
         fail_profile: Sequence[date] = (),
         expected_scans: float = 2.0,
+        scans: int = 2,
+        unprofiled: int = 0,
     ) -> None:
         self.fail_fetch = set(fail_fetch)
         self.fail_profile = set(fail_profile)
         self.expected_scans = expected_scans
+        self.scans = scans
+        self.unprofiled = unprofiled
         self.fetched: Counter[tuple[str, date]] = Counter()
         self._lock = threading.Lock()
 
@@ -59,7 +64,7 @@ class StubSteps:
                 raise ScanDownloadError(night, 3)
         folder = data_dir / night.site.id / str(night.local_date)
         folder.mkdir(parents=True, exist_ok=True)
-        scans = (folder / "scan-1", folder / "scan-2")
+        scans = tuple(folder / f"scan-{n}" for n in range(1, self.scans + 1))
         for scan in scans:
             scan.write_bytes(b"scan")
         return scans
@@ -67,7 +72,7 @@ class StubSteps:
     def profile(self, scans: Sequence[Path], out: Path) -> int:
         if any(scan.parent.name in {str(day) for day in self.fail_profile} for scan in scans):
             raise ContainerRunError(scans[0].parent, 125, "docker daemon not running")
-        return 0
+        return self.unprofiled
 
     def summarize(self, night: Night, profiles: Path) -> NightSummary:
         return NightSummary(
@@ -240,6 +245,49 @@ def test_gappy_night_is_done_and_flagged(tmp_path: Path) -> None:
     assert result.notes == ("gap: 2 of about 85 expected scans",)
 
 
+@pytest.mark.parametrize(
+    "unprofiled",
+    [pytest.param(1, id="1 of 90"), pytest.param(9, id="9 of 90, exactly 10%")],
+)
+def test_night_with_at_most_a_tenth_of_scans_unprofiled_is_done_with_a_remark(
+    tmp_path: Path, unprofiled: int
+) -> None:
+    (result,) = _run(_nights(14), StubSteps(scans=90, unprofiled=unprofiled), _paths(tmp_path))
+
+    assert result.status is NightStatus.DONE
+    assert not result.is_flagged
+    assert result.remarks == (f"no profile from {unprofiled} of 90 scans",)
+
+
+def test_night_with_over_a_tenth_of_scans_unprofiled_is_flagged(tmp_path: Path) -> None:
+    (result,) = _run(_nights(14), StubSteps(scans=90, unprofiled=10), _paths(tmp_path))
+
+    assert result.is_flagged
+    assert result.notes == ("no profile from 10 of 90 scans",)
+    assert result.remarks == ()
+
+
+def test_night_flagged_for_gaps_keeps_its_unprofiled_remark(tmp_path: Path) -> None:
+    stub = StubSteps(expected_scans=85.0, scans=90, unprofiled=1)
+
+    (result,) = _run(_nights(14), stub, _paths(tmp_path))
+
+    assert result.notes == ("gap: 2 of about 85 expected scans",)
+    assert result.remarks == ("no profile from 1 of 90 scans",)
+
+
+def test_night_flagged_for_gaps_and_unprofiled_scans_keeps_both_reasons(tmp_path: Path) -> None:
+    stub = StubSteps(expected_scans=85.0, scans=90, unprofiled=10)
+
+    (result,) = _run(_nights(14), stub, _paths(tmp_path))
+
+    assert result.notes == (
+        "gap: 2 of about 85 expected scans",
+        "no profile from 10 of 90 scans",
+    )
+    assert result.remarks == ()
+
+
 def test_tables_hold_every_done_night_per_site_in_date_order(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     nights = (*_nights(16, 14, 15), night_of(KARX, date(2024, 5, 14)))
@@ -271,6 +319,18 @@ def test_run_log_counts_nights_and_gives_reasons(tmp_path: Path) -> None:
     assert lines[1] == "1 done (1 flagged), 3 already done, 1 failed"
     assert lines[2] == "KMPX 2024-05-14 flagged: gap: 2 of about 85 expected scans"
     assert lines[3].startswith("KMPX 2024-05-15 failed: radar backfill: 3 scans")
+
+
+def test_run_log_reports_unflagged_unprofiled_scans_on_a_note_line(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    results = _run(_nights(14), StubSteps(scans=90, unprofiled=2), paths)
+
+    log = write_run_log(paths.out, datetime(2026, 12, 13, 20, 0, tzinfo=UTC), 0, 1, results)
+
+    assert log.read_text().splitlines()[1:] == [
+        "1 done (0 flagged), 0 already done, 0 failed",
+        "KMPX 2024-05-14 note: no profile from 2 of 90 scans",
+    ]
 
 
 def test_season_nights_cover_each_season_once_per_site_and_year() -> None:
