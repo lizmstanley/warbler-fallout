@@ -70,6 +70,7 @@ radar nights    one row per radar per night, with flags           #3
 radar backfill  all of the above for whole seasons, resumable     #4
 weather nights  overnight MSP weather, one row per night          #5
 ebird mornings  warblers per birder-hour per spot and morning     #6
+ebird synth     synthetic EBD files with invented effort, tests   #22
 ```
 
 The formulas, thresholds, and their sources are in [method.md](method.md).
