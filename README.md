@@ -121,6 +121,16 @@ A blank cell is unknown: no report within 40 minutes of the time, or a report wi
 
 The command makes one IEM request per calendar month, two seconds apart, and retries when IEM answers 429 or 503. Downloads are kept in `data/iem/` (gitignored). A month that ended less than three days ago is downloaded fresh each run, because IEM is still filling it in. A download that does not parse stops the run and names its URL; delete its file in `data/iem/` and rerun.
 
+## Synthetic eBird input
+
+```sh
+uv run warbler-fallout ebird synth --sightings sightings.csv --out-dir data/synthetic --seed 0
+```
+
+Builds EBD-format files, `synthetic_ebd_obs.txt` and `synthetic_ebd_sampling.txt`, from a sighting list that has no effort data, so `ebird mornings` can run at full scale without an EBD download. The CSV needs the columns `observer_key`, `location_key`, `county_code`, `observation_date`, `common_name`, `scientific_name`, and `count`. An empty `count` means present with no count. Each observer, location, county, and date makes one checklist. Its IDs are hashes of those keys, so observer keys stay out of the files. Use opaque tokens as observer keys, never names or initials: a hash of a short name can be guessed back. The command also writes `synthetic_ebd.attribution.txt`, crediting eBird, because the sightings may come from eBird.
+
+The effort on each checklist is invented: a start before noon, a stationary or traveling protocol, up to 300 minutes and 5 km, one observer. The same input and seed give the same files. Use the output for pipeline tests only: its per-birder-hour rates mean nothing.
+
 ## Development
 
 ```sh
